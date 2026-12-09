@@ -3,6 +3,7 @@
 use App\Models\Role;
 use App\Models\Shop;
 use App\Models\ShopMembership;
+use App\Models\TerritoryMunicipality;
 use App\Models\User;
 use Illuminate\Contracts\Console\Kernel;
 
@@ -24,3 +25,10 @@ foreach (['admin', 'adminrecovery', 'owner', 'other', 'security', 'adminsecurity
         ShopMembership::create(['user_id' => $u->id, 'shop_id' => $s->id, 'role_id' => Role::where('name', 'owner')->value('id')]);
     }
 }
+
+// A deterministic, approved-style territory fixture lets browser acceptance
+// cover the customer selector without depending on a network download.
+TerritoryMunicipality::updateOrCreate(['istat_code' => '058091'], [
+    'name' => 'Roma', 'province_code' => 'RM', 'region_name' => 'Lazio',
+    'cadastral_code' => 'H501', 'active' => true, 'source_version' => 'e2e-fixture',
+]);

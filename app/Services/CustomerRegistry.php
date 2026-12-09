@@ -33,9 +33,12 @@ class CustomerRegistry
         return DB::transaction(function () use ($d, $actor, $id) {
             // Serializes duplicate review and idempotent creation within this shop.
             Shop::whereKey(app(TenantContext::class)->id())->lockForUpdate()->firstOrFail();
-            $fields = array_fill_keys(Customer::FIELDS, null);
-            foreach (Customer::FIELDS as $field) {
-                $fields[$field] = $d[$field] ?? null;
+            $c = $id ? Customer::lockForUpdate()->findOrFail($id) : new Customer;
+            $fields = $id ? $c->only(Customer::PROFILE_FIELDS) : array_fill_keys(Customer::PROFILE_FIELDS, null);
+            foreach (Customer::PROFILE_FIELDS as $field) {
+                if (array_key_exists($field, $d)) {
+                    $fields[$field] = $d[$field];
+                }
             }
             $custom = $this->customFields($d['custom_fields'] ?? []);
             $hash = hash('sha256', json_encode([$fields, $custom], JSON_THROW_ON_ERROR));
@@ -44,7 +47,6 @@ class CustomerRegistry
 
                 return [$previous, false];
             }
-            $c = $id ? Customer::lockForUpdate()->findOrFail($id) : new Customer;
             if ($id) {
                 abort_unless($c->version === $d['version'], 409, 'This customer changed. Refresh before saving.');
                 abort_unless($c->status === 'active', 409, 'Restore this customer before editing.');
@@ -57,7 +59,12 @@ class CustomerRegistry
                 $custom = array_replace($c->custom_fields ?? [], $custom);
             }
             $c->custom_fields = $custom ?: null;
-            $changed = array_keys($c->getDirty());
+            $changed = $id
+                ? array_keys($c->getDirty())
+                : array_keys(array_filter($fields, fn ($value) => $value !== null && $value !== ''));
+            if (! $id && $custom) {
+                $changed[] = 'custom_fields';
+            }
             $c->phone_normalized = preg_replace('/\D/', '', $fields['phone'] ?? '') ?: null;
             if (! $id) {
                 $c->creation_key = $d['creation_key'];

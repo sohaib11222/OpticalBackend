@@ -83,8 +83,11 @@ class OpticalWorkflowTest extends TestCase
 
     public function test_each_distinct_record_type_has_validated_fields_and_finalization(): void
     {
-        $this->getJson('/api/v1/optical/dictionary')->assertOk()->assertJsonCount(5, 'data');
-        foreach (['optometry' => ['od_sphere' => 0], 'examination' => ['os_sphere' => 1, 'observations' => 'Synthetic examination'], 'contact_lens' => ['od_power' => -1, 'od_base_curve' => 8.6, 'od_diameter' => 14.2], 'glasses' => ['brand' => 'Test', 'model' => 'Frame', 'color' => 'Blue']] as $kind => $data) {
+        $dictionary = $this->getJson('/api/v1/optical/dictionary')->assertOk()->assertJsonCount(5, 'data')->json('data');
+        $contactDefinition = collect($dictionary)->firstWhere('kind', 'contact_lens');
+        $this->assertArrayHasKey('od_r1_axis', $contactDefinition['fields']);
+        $this->assertArrayHasKey('od_vertex_converted_power', $contactDefinition['fields']);
+        foreach (['optometry' => ['od_sphere' => 0], 'examination' => ['os_sphere' => 1, 'observations' => 'Synthetic examination'], 'contact_lens' => ['od_power' => -1, 'od_base_curve' => 8.6, 'od_diameter' => 14.2, 'od_r1_mm' => 7.9, 'od_r1_axis' => 45, 'od_r2_mm' => 7.7, 'od_r2_axis' => 135, 'od_but_seconds' => 11, 'od_schirmer_mm' => 15, 'od_spectacle_power' => -4, 'od_vertex_converted_power' => -3.82, 'vertex_distance' => 12, 'trial_lens_fitting' => 'Comfortable after trial', 'supply_quantity' => 6, 'next_follow_up' => '2026-06-01'], 'glasses' => ['brand' => 'Test', 'model' => 'Frame', 'color' => 'Blue']] as $kind => $data) {
             $p = $this->payload();
             $p['data'] = $data;
             $id = $this->postJson($this->path('/'.$kind), $p)->assertCreated()->assertJsonPath('data.kind', $kind)->json('data.id');

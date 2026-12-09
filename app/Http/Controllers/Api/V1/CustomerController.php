@@ -28,7 +28,7 @@ class CustomerController extends Controller
                 ? "first_name || ' ' || last_name"
                 : "CONCAT(first_name, ' ', last_name)";
             $q->where(function ($n) use ($v, $fullName) {
-                foreach (['first_name', 'last_name', 'email', 'phone', 'postal_code'] as $field) {
+                foreach (['first_name', 'last_name', 'email', 'phone', 'postal_code', 'fiscal_code'] as $field) {
                     $n->orWhereRaw("$field LIKE ? ESCAPE '!'", [$v]);
                 }
                 $n->orWhereRaw("$fullName LIKE ? ESCAPE '!'", [$v]);
@@ -50,7 +50,7 @@ class CustomerController extends Controller
 
     public function show(int $id)
     {
-        $c = Customer::findOrFail($id);
+        $c = Customer::with(['birthMunicipality', 'residenceMunicipality', 'billingMunicipality'])->findOrFail($id);
         Gate::authorize('view', $c);
 
         return new CustomerResource($c);
@@ -60,7 +60,7 @@ class CustomerController extends Controller
     {
         [$c,$created] = $registry->save($r->validated(), $r->user()->id);
 
-        return (new CustomerResource($c))->response()->setStatusCode($created ? 201 : 200);
+        return (new CustomerResource($c->load(['birthMunicipality', 'residenceMunicipality', 'billingMunicipality'])))->response()->setStatusCode($created ? 201 : 200);
     }
 
     public function update(CustomerRequest $r, CustomerRegistry $registry, int $id)
@@ -69,7 +69,7 @@ class CustomerController extends Controller
         Gate::authorize('update', $c);
         [$c] = $registry->save($r->validated(), $r->user()->id, $id);
 
-        return new CustomerResource($c);
+        return new CustomerResource($c->load(['birthMunicipality', 'residenceMunicipality', 'billingMunicipality']));
     }
 
     public function duplicates(CustomerRequest $r, CustomerRegistry $registry)

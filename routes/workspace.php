@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\V1\AgendaController;
 use App\Http\Controllers\Api\V1\CatalogController;
 use App\Http\Controllers\Api\V1\CustomerController;
+use App\Http\Controllers\Api\V1\CustomerProfileController;
 use App\Http\Controllers\Api\V1\CustomerImportController;
 use App\Http\Controllers\Api\V1\DocumentController;
 use App\Http\Controllers\Api\V1\NoticeController;
@@ -66,9 +67,18 @@ Route::get('customers/{customer}/optical/{id}', [OpticalController::class, 'show
 Route::patch('customers/{customer}/optical/{id}', [OpticalController::class, 'update'])->whereNumber(['customer', 'id']);
 Route::post('customers/{customer}/optical/{id}/finalize', [OpticalController::class, 'finalize'])->whereNumber(['customer', 'id']);
 Route::post('customers/{customer}/optical/{id}/amend', [OpticalController::class, 'amend'])->whereNumber(['customer', 'id']);
+Route::get('territories/countries', [CustomerProfileController::class, 'countries']);
+Route::get('territories/municipalities', [CustomerProfileController::class, 'municipalities']);
+Route::post('customers/identity/fiscal-code', [CustomerProfileController::class, 'fiscalCode']);
+Route::post('customers/identity/health-card', [CustomerProfileController::class, 'parseHealthCard']);
 Route::get('customers', [CustomerController::class, 'index']);
 Route::post('customers', [CustomerController::class, 'store']);
 Route::post('customers/duplicate-check', [CustomerController::class, 'duplicates']);
+Route::get('customers/{customer}/family', [CustomerProfileController::class, 'family'])->whereNumber('customer');
+Route::post('customers/{customer}/family', [CustomerProfileController::class, 'linkFamily'])->whereNumber('customer');
+Route::delete('customers/{customer}/family/{family}', [CustomerProfileController::class, 'unlinkFamily'])->whereNumber(['customer', 'family']);
+Route::get('customers/{customer}/privacy', [CustomerProfileController::class, 'privacy'])->whereNumber('customer');
+Route::post('customers/{customer}/privacy', [CustomerProfileController::class, 'savePrivacy'])->whereNumber('customer');
 Route::get('customers/{id}', [CustomerController::class, 'show'])->whereNumber('id');
 Route::patch('customers/{id}', [CustomerController::class, 'update'])->whereNumber('id');
 Route::patch('customers/{id}/status', [CustomerController::class, 'status'])->whereNumber('id');
