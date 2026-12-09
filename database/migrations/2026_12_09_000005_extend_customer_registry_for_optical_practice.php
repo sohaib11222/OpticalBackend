@@ -106,7 +106,9 @@ return new class extends Migration
             $t->foreignId('recorded_by')->constrained('users')->restrictOnDelete();
             $t->timestamp('recorded_at');
             $t->foreign(['shop_id', 'customer_id'])->references(['shop_id', 'id'])->on('customers')->restrictOnDelete();
-            $t->index(['shop_id', 'customer_id', 'recorded_at']);
+            // MySQL limits identifiers to 64 characters; Laravel's generated
+            // name for this table/column combination exceeds that limit.
+            $t->index(['shop_id', 'customer_id', 'recorded_at'], 'customer_privacy_events_shop_customer_recorded_idx');
         });
 
         $now = now();
