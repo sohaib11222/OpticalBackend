@@ -33,4 +33,9 @@ class OrderItem extends Model
     {
         return $this->belongsTo(Product::class);
     }
+
+    public function isStockedProduct(): bool
+    {
+        return $this->line_type === 'product' && $this->product_id !== null;
+    }
 }

@@ -15,7 +15,7 @@ class Order extends Model
 
     protected function casts(): array
     {
-        return ['customer_snapshot' => 'array', 'version' => 'integer', 'total_minor' => 'integer', 'price_decimals' => 'integer', 'confirmed_at' => 'datetime', 'fulfilled_at' => 'datetime', 'cancelled_at' => 'datetime', 'reversed_at' => 'datetime'];
+        return ['customer_snapshot' => 'array', 'intended_uses' => 'array', 'version' => 'integer', 'subtotal_minor' => 'integer', 'discount_percent' => 'decimal:2', 'discount_minor' => 'integer', 'total_minor' => 'integer', 'price_decimals' => 'integer', 'quoted_at' => 'datetime', 'confirmed_at' => 'datetime', 'fulfilled_at' => 'datetime', 'cancelled_at' => 'datetime', 'reversed_at' => 'datetime'];
     }
 
     protected static function booted(): void
@@ -51,5 +51,10 @@ class Order extends Model
     public function sales()
     {
         return $this->hasMany(SaleEntry::class);
+    }
+
+    public function laboratoryJob()
+    {
+        return $this->hasOne(LaboratoryJob::class);
     }
 }
