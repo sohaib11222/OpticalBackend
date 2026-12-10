@@ -12,7 +12,7 @@ class AccessCatalog
 
     public const ACTIONS = ['create', 'edit', 'archive', 'print', 'export'];
 
-    public const NEW_PERMISSIONS = ['employees.read', 'employees.manage', 'audit.read', 'audit.export', 'audit.print', 'operations.read', 'reminders.read', 'reminders.write', 'followups.read', 'followups.write', 'communications.read', 'communications.send', 'communications.manage', 'payments.read', 'payments.write', 'payments.reverse', 'payments.print', 'payments.export', 'laboratory.read', 'laboratory.write', 'laboratory.deliver', 'support.read', 'support.create', 'support.reply', 'support.manage'];
+    public const NEW_PERMISSIONS = ['employees.read', 'employees.manage', 'audit.read', 'audit.export', 'audit.print', 'operations.read', 'reminders.read', 'reminders.write', 'followups.read', 'followups.write', 'communications.read', 'communications.send', 'communications.manage', 'payments.read', 'payments.write', 'payments.reverse', 'payments.print', 'payments.export', 'laboratory.read', 'laboratory.write', 'laboratory.deliver', 'support.read', 'support.create', 'support.reply', 'support.manage', 'accounting.read', 'accounting.write', 'accounting.export', 'fiscal.read', 'fiscal.write', 'fiscal.submit', 'compliance.read', 'compliance.write', 'reports.advanced'];
 
     public static function additions(): array
     {
@@ -35,7 +35,7 @@ class AccessCatalog
             'salesperson' => [...$common, 'customers.read', 'products.read', 'stock.read', 'orders.read', 'reminders.read', 'support.read', 'support.create', 'support.reply'],
             'cashier' => [...$common, 'customers.read', 'products.read', 'orders.read', 'orders.write', 'orders.create', 'orders.edit', 'orders.fulfil', 'orders.print', 'laboratory.read', 'laboratory.deliver', 'reports.read', 'payments.read', 'payments.write', 'payments.print', 'reminders.read', 'support.read', 'support.create', 'support.reply'],
             'warehouse' => [...$common, 'products.read', 'stock.read', 'stock.write', 'stock.create', 'stock.edit', 'stock.print', 'suppliers.read', 'procurement.read', 'procurement.write', 'orders.read', 'laboratory.read', 'laboratory.write', 'reminders.read', 'support.read', 'support.create', 'support.reply'],
-            'store_administrator' => [...$common, 'customers.read', 'products.read', 'orders.read', 'laboratory.read', 'laboratory.write', 'laboratory.deliver', 'agenda.read', 'files.read', 'reminders.read', 'followups.read', 'communications.read', 'support.read', 'support.create', 'support.reply', 'support.manage'],
+            'store_administrator' => [...$common, 'customers.read', 'products.read', 'orders.read', 'laboratory.read', 'laboratory.write', 'laboratory.deliver', 'agenda.read', 'files.read', 'reminders.read', 'followups.read', 'communications.read', 'accounting.read', 'fiscal.read', 'compliance.read', 'support.read', 'support.create', 'support.reply', 'support.manage'],
         ];
     }
 

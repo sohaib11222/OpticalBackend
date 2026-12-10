@@ -15,4 +15,9 @@ class VistaPublication extends Model
     {
         return ['mapping' => 'array', 'visible' => 'boolean'];
     }
+
+    public function product()
+    {
+        return $this->belongsTo(Product::class);
+    }
 }

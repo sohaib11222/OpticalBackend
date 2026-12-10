@@ -15,7 +15,7 @@ class OrderItem extends Model
 
     protected function casts(): array
     {
-        return ['quantity' => 'integer', 'unit_price_minor' => 'integer', 'total_minor' => 'integer'];
+        return ['quantity' => 'integer', 'unit_price_minor' => 'integer', 'unit_cost_minor' => 'integer', 'total_minor' => 'integer'];
     }
 
     protected static function booted(): void

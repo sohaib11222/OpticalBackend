@@ -83,10 +83,10 @@ class Orders
                     abort_if(isset($seenProductSlots[$key]), 422, 'The same product can only appear once in an optical cart slot.');
                     $seenProductSlots[$key] = true;
                     $unitPrice = $product->price_minor;
-                    $line = ['product_id' => $product->id, 'line_type' => 'product', 'slot' => $item['slot'], 'service_code' => null, 'name' => $product->name, 'sku' => $product->sku, 'brand' => $product->brand, 'model' => $product->model, 'color' => $product->color];
+                    $line = ['product_id' => $product->id, 'line_type' => 'product', 'slot' => $item['slot'], 'service_code' => null, 'name' => $product->name, 'sku' => $product->sku, 'brand' => $product->brand, 'model' => $product->model, 'color' => $product->color, 'unit_cost_minor' => $product->average_cost_minor ?: $product->cost_minor];
                 } else {
                     $unitPrice = Money::parse($item['unit_price'], $shop->currency, 'service price');
-                    $line = ['product_id' => null, 'line_type' => 'service', 'slot' => $item['slot'], 'service_code' => $item['service_code'], 'name' => $item['name'], 'sku' => $item['service_code'] ?: 'SERVICE', 'brand' => '', 'model' => '', 'color' => ''];
+                    $line = ['product_id' => null, 'line_type' => 'service', 'slot' => $item['slot'], 'service_code' => $item['service_code'], 'name' => $item['name'], 'sku' => $item['service_code'] ?: 'SERVICE', 'brand' => '', 'model' => '', 'color' => '', 'unit_cost_minor' => 0];
                 }
                 $lineTotal = $unitPrice * $item['quantity'];
                 $subtotal += $lineTotal;

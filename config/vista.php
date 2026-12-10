@@ -13,6 +13,9 @@ return [
     // Very large image batches still use the durable integrations queue.
     'publications_sync' => filter_var(env('VISTA_PUBLICATIONS_SYNC', true), FILTER_VALIDATE_BOOL),
     'publications_sync_max_images' => max(1, min(25, (int) env('VISTA_PUBLICATIONS_SYNC_MAX_IMAGES', 12))),
+    // This remains false until a Marketplace-signed stock-event contract and
+    // provider adapter are deployed. The allocated outbox flow is always safe.
+    'inventory_synchronization_enabled' => filter_var(env('VISTA_INVENTORY_SYNCHRONIZATION_ENABLED', false), FILTER_VALIDATE_BOOL),
     'sync_interval_seconds' => max(60, (int) env('VISTA_SYNC_INTERVAL_SECONDS', 120)),
     // The CRM refreshes provider entitlement shortly before this cache expires.
     // A failed refresh is fail-closed by default, so a cancelled seller cannot

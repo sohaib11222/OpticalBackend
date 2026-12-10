@@ -15,7 +15,7 @@ class VistaConnection extends Model
 
     protected function casts(): array
     {
-        return ['access_token' => 'encrypted', 'expires_at' => 'datetime', 'synced_at' => 'datetime', 'next_sync_at' => 'datetime', 'checkpoint' => 'array'];
+        return ['access_token' => 'encrypted', 'expires_at' => 'datetime', 'synced_at' => 'datetime', 'next_sync_at' => 'datetime', 'inventory_checked_at' => 'datetime', 'checkpoint' => 'array'];
     }
 
     public function vista360Entitlement()

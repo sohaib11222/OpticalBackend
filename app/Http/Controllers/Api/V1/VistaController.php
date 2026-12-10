@@ -7,6 +7,7 @@ use App\Integrations\Vista\PublicationFields;
 use App\Integrations\Vista\PublishVista;
 use App\Integrations\Vista\ScheduleVistaSync;
 use App\Integrations\Vista\VistaClient;
+use App\Services\Marketplace\InventorySynchronization;
 use App\Jobs\PublishVistaProduct;
 use App\Jobs\ProcessCustomerImport;
 use App\Jobs\SyncVista;
@@ -191,7 +192,7 @@ class VistaController extends Controller
             app(ScheduleVistaSync::class)->dispatch($connection);
         }
 
-        return ['data' => ['enabled' => (bool) config('vista.enabled'), 'connection' => VistaConnection::first(), 'stock_policy' => 'allocated', 'source' => 'vista_express',
+        return ['data' => ['enabled' => (bool) config('vista.enabled'), 'connection' => VistaConnection::first(), 'stock_policy' => VistaConnection::first()?->inventory_mode ?: 'allocated', 'source' => 'vista_express',
             'processing' => ['worker_active' => \App\Services\QueueHealth::active('integrations')]]];
     }
 
@@ -200,6 +201,25 @@ class VistaController extends Controller
         $this->permit('integrations.publish');
 
         return $client->send('GET', 'catalog-metadata', [], VistaConnection::firstOrFail());
+    }
+
+    public function inventoryHealth(InventorySynchronization $synchronization)
+    {
+        $this->permit('integrations.read');
+        return ['data' => $synchronization->health(VistaConnection::firstOrFail())];
+    }
+
+    public function inventoryMode(Request $request, InventorySynchronization $synchronization)
+    {
+        foreach (['integrations.write', 'stock.write'] as $permission) $this->permit($permission);
+        $data = $request->validate(['mode' => 'required|in:allocated,synchronized']);
+        return ['data' => $synchronization->configure(VistaConnection::firstOrFail(), $data['mode'], $request->user()->id)];
+    }
+
+    public function reconcileInventory(Request $request, InventorySynchronization $synchronization)
+    {
+        foreach (['integrations.read', 'stock.read'] as $permission) $this->permit($permission);
+        return ['data' => $synchronization->reconcile(VistaConnection::firstOrFail(), $request->user()->id)];
     }
 
     public function sync(Request $r)

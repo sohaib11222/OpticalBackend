@@ -1,12 +1,14 @@
 <?php
 
 use App\Http\Controllers\Api\V1\AgendaController;
+use App\Http\Controllers\Api\V1\AnalyticsController;
 use App\Http\Controllers\Api\V1\CatalogController;
 use App\Http\Controllers\Api\V1\CustomerController;
 use App\Http\Controllers\Api\V1\LaboratoryJobController;
 use App\Http\Controllers\Api\V1\CustomerProfileController;
 use App\Http\Controllers\Api\V1\CustomerImportController;
 use App\Http\Controllers\Api\V1\DocumentController;
+use App\Http\Controllers\Api\V1\FinancialAdministrationController;
 use App\Http\Controllers\Api\V1\NoticeController;
 use App\Http\Controllers\Api\V1\OpticalController;
 use App\Http\Controllers\Api\V1\OpticalServiceController;
@@ -25,6 +27,23 @@ Route::get('customers/{id}/sales', [OrderController::class, 'customerSales'])->w
 Route::get('dashboard', [ReportController::class, 'dashboard']);
 Route::get('reports/sales', [ReportController::class, 'sales']);
 Route::get('reports/sales/export', [ReportController::class, 'export']);
+Route::get('reports/analytics', [AnalyticsController::class, 'overview']);
+Route::get('administration/payables', [FinancialAdministrationController::class, 'payables']);
+Route::post('administration/payables', [FinancialAdministrationController::class, 'savePayable']);
+Route::get('administration/payables/{id}', [FinancialAdministrationController::class, 'payable'])->whereNumber('id');
+Route::patch('administration/payables/{id}', [FinancialAdministrationController::class, 'savePayable'])->whereNumber('id');
+Route::post('administration/payables/{id}/payments', [FinancialAdministrationController::class, 'payablePayment'])->whereNumber('id');
+Route::get('administration/cash-movements', [FinancialAdministrationController::class, 'cash']);
+Route::post('administration/cash-movements', [FinancialAdministrationController::class, 'recordCash']);
+Route::get('administration/accountant-export', [FinancialAdministrationController::class, 'accountantExport']);
+Route::get('administration/fiscal-documents', [FinancialAdministrationController::class, 'fiscal']);
+Route::post('administration/fiscal-documents', [FinancialAdministrationController::class, 'saveFiscal']);
+Route::patch('administration/fiscal-documents/{id}', [FinancialAdministrationController::class, 'saveFiscal'])->whereNumber('id');
+Route::post('administration/fiscal-documents/{id}/finalize', [FinancialAdministrationController::class, 'finalizeFiscal'])->whereNumber('id');
+Route::post('administration/fiscal-documents/{id}/submit', [FinancialAdministrationController::class, 'submitFiscal'])->whereNumber('id');
+Route::get('administration/compliance', [FinancialAdministrationController::class, 'compliance']);
+Route::post('administration/compliance', [FinancialAdministrationController::class, 'saveCompliance']);
+Route::patch('administration/compliance/{id}', [FinancialAdministrationController::class, 'saveCompliance'])->whereNumber('id');
 Route::get('orders', [OrderController::class, 'index']);
 Route::post('orders', [OrderController::class, 'store']);
 Route::get('orders/{id}', [OrderController::class, 'show'])->whereNumber('id');
@@ -138,6 +157,9 @@ Route::get('private-files/{id}', [PrivateFileController::class, 'show'])->whereN
 
 Route::get('integrations/vista', [VistaController::class, 'show']);
 Route::get('integrations/vista/metadata', [VistaController::class, 'metadata']);
+Route::get('integrations/vista/inventory-health', [VistaController::class, 'inventoryHealth']);
+Route::patch('integrations/vista/inventory-mode', [VistaController::class, 'inventoryMode']);
+Route::post('integrations/vista/reconcile-inventory', [VistaController::class, 'reconcileInventory']);
 Route::post('integrations/vista/sync', [VistaController::class, 'sync']);
 Route::post('integrations/vista/disconnect', [VistaController::class, 'disconnect']);
 Route::get('integrations/vista/records/{kind}', [VistaController::class, 'records'])->whereIn('kind', ['products', 'orders', 'customers']);
