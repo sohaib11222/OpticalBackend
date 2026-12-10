@@ -63,7 +63,7 @@ class CatalogController extends Controller
         if (! empty($d['category_id'])) {
             ProductCategory::findOrFail($d['category_id']);
         }
-        $q = Product::with(['category', 'balance', 'primaryImage', 'parentProduct:id,name,sku'])->when($d['status'] ?? null, fn ($q, $v) => $q->where('status', $v))->when($d['category_id'] ?? null, fn ($q, $v) => $q->where('category_id', $v));
+        $q = Product::with(['category', 'balance', 'balances.location', 'supplier:id,name,code', 'primaryImage', 'parentProduct:id,name,sku'])->when($d['status'] ?? null, fn ($q, $v) => $q->where('status', $v))->when($d['category_id'] ?? null, fn ($q, $v) => $q->where('category_id', $v));
         if (! empty($d['family_id'])) {
             $base = Product::findOrFail($d['family_id']);
             $family = $base->parent_product_id ?? $base->id;
@@ -72,7 +72,7 @@ class CatalogController extends Controller
         if (! empty($d['search'])) {
             $term = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], mb_strtolower($d['search'])).'%';
             $q->where(function ($q) use ($term) {
-                foreach (['name', 'sku', 'brand', 'model', 'color'] as $f) {
+                foreach (['name', 'sku', 'barcode', 'brand', 'model', 'color'] as $f) {
                     $q->orWhereRaw("LOWER($f) LIKE ? ESCAPE '!'", [$term]);
                 }
             });
@@ -95,12 +95,12 @@ class CatalogController extends Controller
     {
         $this->permit('products.read');
 
-        return ['data' => Product::with(['category', 'balance', 'images', 'primaryImage', 'parentProduct:id,name,sku'])->findOrFail($id)];
+        return ['data' => Product::with(['category', 'balance', 'balances.location', 'supplier:id,name,code', 'images', 'primaryImage', 'parentProduct:id,name,sku'])->findOrFail($id)];
     }
 
     private function fields(Request $r, bool $editing = false): array
     {
-        return $r->validate(['name' => 'required|string|max:200', 'sku' => ['nullable', 'string', 'max:80', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]*$/'], 'brand' => 'required|string|max:100', 'model' => 'required|string|max:100', 'color' => 'required|string|max:80', 'description' => 'nullable|string|max:10000', 'category_id' => 'required|integer|min:1', 'price' => 'required|string|max:24', 'low_stock_threshold' => 'required|integer|min:0|max:1000000', 'initial_quantity' => $editing ? 'prohibited' : 'required|integer|min:0|max:1000000', 'version' => $editing ? 'required|integer|min:1' : 'prohibited', 'creation_key' => $editing ? 'prohibited' : 'required|uuid', 'parent_product_id' => $editing ? 'prohibited' : 'nullable|integer|min:1', 'variation_attributes' => 'nullable|array:size,material,lens_width,bridge_width,temple_length,base_curve,diameter,power', 'variation_attributes.*' => 'nullable|string|max:100', 'status' => 'prohibited', 'shop_id' => 'prohibited', 'on_hand' => 'prohibited', 'reserved' => 'prohibited', 'currency' => 'prohibited', 'price_minor' => 'prohibited']);
+        return $r->validate(['name' => 'required|string|max:200', 'sku' => ['nullable', 'string', 'max:80', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]*$/'], 'barcode' => 'nullable|string|max:100', 'brand' => 'required|string|max:100', 'product_line' => 'nullable|string|max:100', 'model' => 'required|string|max:100', 'color' => 'required|string|max:80', 'material' => 'nullable|string|max:100', 'optical_attributes' => 'nullable|array', 'optical_attributes.*' => 'nullable|string|max:150', 'warranty_months' => 'nullable|integer|min:0|max:600', 'tags' => 'nullable|array|max:30', 'tags.*' => 'string|max:60', 'supplier_id' => 'nullable|integer|min:1', 'description' => 'nullable|string|max:10000', 'category_id' => 'required|integer|min:1', 'price' => 'required|string|max:24', 'cost' => 'nullable|string|max:24', 'low_stock_threshold' => 'required|integer|min:0|max:1000000', 'initial_quantity' => $editing ? 'prohibited' : 'required|integer|min:0|max:1000000', 'version' => $editing ? 'required|integer|min:1' : 'prohibited', 'creation_key' => $editing ? 'prohibited' : 'required|uuid', 'parent_product_id' => $editing ? 'prohibited' : 'nullable|integer|min:1', 'variation_attributes' => 'nullable|array:size,material,lens_width,bridge_width,temple_length,base_curve,diameter,power', 'variation_attributes.*' => 'nullable|string|max:100', 'status' => 'prohibited', 'shop_id' => 'prohibited', 'on_hand' => 'prohibited', 'reserved' => 'prohibited', 'currency' => 'prohibited', 'price_minor' => 'prohibited']);
     }
 
     public function store(Request $r, Catalog $service)
@@ -138,7 +138,7 @@ class CatalogController extends Controller
             Product::findOrFail($d['product_id']);
         }
 
-        return StockBalance::with('product.category')->when($d['search'] ?? null, function ($q, $v) {
+        return StockBalance::with(['product.category', 'location'])->when($d['search'] ?? null, function ($q, $v) {
             $term = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], mb_strtolower($v)).'%';
             $q->whereHas('product', fn ($p) => $p->where(fn ($p) => $p->whereRaw("LOWER(name) LIKE ? ESCAPE '!'", [$term])->orWhereRaw("LOWER(sku) LIKE ? ESCAPE '!'", [$term])));
         })->when($d['product_id'] ?? null, fn ($q, $v) => $q->where('product_id', $v))->when($d['low'] ?? false, fn ($q) => $q->whereHas('product', fn ($p) => $p->where('status', 'active')->whereRaw('stock_balances.on_hand - stock_balances.reserved <= products.low_stock_threshold')))->orderBy('product_id')->paginate(30);
@@ -148,7 +148,7 @@ class CatalogController extends Controller
     {
         $this->permit('stock.read');
         Product::findOrFail($id);
-        $d = $r->validate(['page' => 'nullable|integer|min:1', 'kind' => 'nullable|in:receipt,adjustment,adjustment_reversal,reservation,release,fulfilment,sale_reversal']);
+        $d = $r->validate(['page' => 'nullable|integer|min:1', 'kind' => 'nullable|in:receipt,adjustment,adjustment_reversal,reservation,release,fulfilment,sale_reversal,purchase_receipt,purchase_return,transfer_out,transfer_in']);
 
         return StockMovement::where('product_id', $id)->with(['actor:id,name', 'reversal:id,reverses_id'])->when($d['kind'] ?? null, fn ($q, $v) => $q->where('kind', $v))->orderByDesc('id')->paginate(30);
     }
@@ -156,7 +156,7 @@ class CatalogController extends Controller
     public function move(Request $r, Inventory $service, int $id)
     {
         $this->permit('stock.write');
-        $d = $r->validate(['kind' => 'required|in:receipt,adjustment', 'quantity' => 'required|integer|between:-1000000,1000000', 'reason' => 'required|string|min:3|max:2000', 'version' => 'required|integer|min:1', 'creation_key' => 'required|uuid', 'shop_id' => 'prohibited']);
+        $d = $r->validate(['kind' => 'required|in:receipt,adjustment', 'quantity' => 'required|integer|between:-1000000,1000000', 'reason' => 'required|string|min:3|max:2000', 'location_id' => 'nullable|integer|min:1', 'version' => 'required|integer|min:1', 'creation_key' => 'required|uuid', 'shop_id' => 'prohibited']);
         $d['quantity'] = (int) $d['quantity'];
         $d['version'] = (int) $d['version'];
 

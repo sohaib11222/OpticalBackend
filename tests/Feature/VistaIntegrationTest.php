@@ -350,7 +350,10 @@ class VistaIntegrationTest extends TestCase
             }
             if (str_ends_with($request->url(), '/catalog-metadata')) {
                 return Http::response(['data' => [
-                    'schema_version' => 3,
+                    // Version 4 is the currently deployed category-form
+                    // contract. Older metadata is deliberately rejected by
+                    // PublicationFields before stock can be reserved.
+                    'schema_version' => 4,
                     'common_fields' => [
                         ['key' => 'gallery_image_ids', 'type' => 'images', 'required' => false],
                     ],

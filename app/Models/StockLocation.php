@@ -10,4 +10,9 @@ class StockLocation extends Model
     use BelongsToShop;
 
     protected $guarded = ['id', 'shop_id'];
+
+    protected function casts(): array
+    {
+        return ['is_default' => 'boolean', 'active' => 'boolean'];
+    }
 }

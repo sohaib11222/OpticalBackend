@@ -17,9 +17,11 @@ class Catalog
             $shop = ShopLock::acquire();
             abort_unless($shop->currency, 409, 'Set the shop currency in shop settings before creating products.');
             $category = ProductCategory::findOrFail($d['category_id']);
-            $fields = array_intersect_key($d, array_flip(['name', 'sku', 'brand', 'model', 'color', 'description', 'category_id', 'low_stock_threshold']));
+            $fields = array_intersect_key($d, array_flip(['name', 'sku', 'barcode', 'brand', 'product_line', 'model', 'color', 'material', 'optical_attributes', 'warranty_months', 'tags', 'supplier_id', 'description', 'category_id', 'low_stock_threshold']));
             $fields['sku'] = strtoupper(trim($fields['sku'] ?? ''));
+            $fields['barcode'] = trim($fields['barcode'] ?? '') ?: null;
             $fields['price_minor'] = Money::parse($d['price'], $shop->currency);
+            $fields['cost_minor'] = Money::parse($d['cost'] ?? '0', $shop->currency);
             $fields['currency'] = $shop->currency;
             $fields['price_decimals'] = Money::precision($shop->currency);
             // Hash the requested SKU (including automatic mode), never a newly generated value.
@@ -111,7 +113,7 @@ class Catalog
             }
             $b = $p->balance()->firstOrFail();
             abort_if($d['status'] === 'archived' && $p->variations()->where('status', '!=', 'archived')->exists(), 409, 'Archive the product variations individually before archiving their base product.');
-            abort_if($d['status'] === 'archived' && $b->reserved > 0, 409, 'Resolve reserved orders before archiving this product.');
+            abort_if($d['status'] === 'archived' && $p->balances()->where('reserved', '>', 0)->exists(), 409, 'Resolve reserved orders before archiving this product.');
             $p->status = $d['status'];
             $p->version++;
             $p->save();

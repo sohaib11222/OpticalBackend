@@ -15,7 +15,7 @@ class Product extends Model
 
     protected function casts(): array
     {
-        return ['price_minor' => 'integer', 'price_decimals' => 'integer', 'version' => 'integer', 'low_stock_threshold' => 'integer', 'variation_attributes' => 'array'];
+        return ['price_minor' => 'integer', 'cost_minor' => 'integer', 'average_cost_minor' => 'integer', 'price_decimals' => 'integer', 'version' => 'integer', 'low_stock_threshold' => 'integer', 'warranty_months' => 'integer', 'variation_attributes' => 'array', 'optical_attributes' => 'array', 'tags' => 'array'];
     }
 
     public function parentProduct()
@@ -36,6 +36,26 @@ class Product extends Model
     public function balance()
     {
         return $this->hasOne(StockBalance::class);
+    }
+
+    public function balances()
+    {
+        return $this->hasMany(StockBalance::class);
+    }
+
+    public function supplier()
+    {
+        return $this->belongsTo(Supplier::class);
+    }
+
+    public function priceListItems()
+    {
+        return $this->hasMany(SupplierPriceListItem::class);
+    }
+
+    public function batches()
+    {
+        return $this->hasMany(InventoryBatch::class);
     }
 
     public function images()

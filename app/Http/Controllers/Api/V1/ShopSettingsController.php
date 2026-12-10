@@ -44,7 +44,13 @@ class ShopSettingsController extends Controller
             $s->notification_preferences = $d['notification_preferences'];
             $s->settings_version++;
             $s->save();
-            StockLocation::updateOrCreate([], ['name' => $d['stock_location']]);
+            $location = StockLocation::first();
+            if ($location) {
+                $location->name = $d['stock_location'];
+                $location->save();
+            } else {
+                StockLocation::create(['name' => $d['stock_location'], 'code' => 'MAIN', 'location_type' => 'warehouse', 'is_default' => true, 'active' => true]);
+            }
             Audit::record('shop.settings_updated', $s->id, $r->user()->id, 'shop', $s->id);
         });
 

@@ -1,0 +1,204 @@
+<?php
+
+namespace App\Services\Commerce;
+
+use App\Models\InventoryBatch;
+use App\Models\Product;
+use App\Models\PurchaseOrder;
+use App\Models\PurchaseOrderItem;
+use App\Models\Shop;
+use App\Models\StockBalance;
+use App\Models\StockLocation;
+use App\Models\StockMovement;
+use App\Models\StockTransfer;
+use App\Models\StockTransferItem;
+use App\Models\Supplier;
+use App\Services\Audit;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+
+/** Procurement uses Inventory's immutable, idempotent ledger; it never mutates a balance directly. */
+class Procurement
+{
+    public function createPurchaseOrder(array $d, int $actor): PurchaseOrder
+    {
+        return DB::transaction(function () use ($d, $actor) {
+            ShopLock::acquire();
+            $hash = hash('sha256', json_encode($d, JSON_THROW_ON_ERROR));
+            if ($old = PurchaseOrder::where('creation_key', $d['creation_key'])->first()) {
+                abort_unless(hash_equals($old->creation_hash, $hash), 409, 'This purchase-order key was already used with different details.');
+                return $old->load(['supplier', 'location', 'items.product']);
+            }
+            $supplier = Supplier::where('active', true)->findOrFail($d['supplier_id']);
+            $location = StockLocation::where('active', true)->findOrFail($d['location_id']);
+            $order = PurchaseOrder::create([
+                'supplier_id' => $supplier->id, 'location_id' => $location->id,
+                'number' => $this->nextNumber(), 'expected_on' => $d['expected_on'] ?? null,
+                'notes' => $d['notes'] ?? null, 'creation_key' => $d['creation_key'],
+                'creation_hash' => $hash, 'created_by' => $actor,
+            ]);
+            foreach ($d['items'] as $line) {
+                $product = Product::findOrFail($line['product_id']);
+                PurchaseOrderItem::create([
+                    'purchase_order_id' => $order->id, 'product_id' => $product->id,
+                    'product_name' => $product->name, 'product_sku' => $product->sku,
+                    'ordered_quantity' => $line['quantity'], 'unit_cost_minor' => Money::parse($line['unit_cost'], $product->currency),
+                    'currency' => $product->currency, 'price_decimals' => $product->price_decimals,
+                ]);
+            }
+            Audit::record('purchase_order.created', $order->shop_id, $actor, 'purchase_order', $order->id);
+            return $order->fresh()->load(['supplier', 'location', 'items.product']);
+        }, 3);
+    }
+
+    public function transitionPurchaseOrder(int $id, array $d, int $actor): PurchaseOrder
+    {
+        return DB::transaction(function () use ($id, $d, $actor) {
+            ShopLock::acquire();
+            $order = PurchaseOrder::lockForUpdate()->findOrFail($id);
+            abort_unless($order->version === (int) $d['version'], 409, 'Purchase order changed. Refresh before continuing.');
+            $action = $d['action'];
+            if ($action === 'order') {
+                abort_unless($order->status === 'draft', 422, 'Only a draft purchase order can be sent.');
+                $order->status = 'ordered';
+                $order->ordered_at = now();
+            } elseif ($action === 'cancel') {
+                abort_unless(in_array($order->status, ['draft', 'ordered']), 422, 'Only an unreceived purchase order can be cancelled.');
+                $order->status = 'cancelled';
+            } elseif ($action === 'verify_invoice') {
+                abort_unless(in_array($order->status, ['partially_received', 'received']), 422, 'Receive goods before verifying an invoice.');
+                $order->invoice_number = $d['invoice_number'];
+                $order->invoice_due_on = $d['invoice_due_on'] ?? null;
+                $order->invoice_status = 'verified';
+            }
+            $order->version++;
+            $order->save();
+            Audit::record('purchase_order.'.$action, $order->shop_id, $actor, 'purchase_order', $order->id);
+            return $order->load(['supplier', 'location', 'items.product']);
+        }, 3);
+    }
+
+    public function receivePurchaseOrder(int $id, array $d, int $actor): PurchaseOrder
+    {
+        return DB::transaction(function () use ($id, $d, $actor) {
+            ShopLock::acquire();
+            $order = PurchaseOrder::with('items.product')->lockForUpdate()->findOrFail($id);
+            $keys = collect($d['items'])->map(fn ($line) => 'po:'.$order->id.':receipt:'.$d['creation_key'].':'.$line['id']);
+            $already = StockMovement::whereIn('request_key', $keys)->count();
+            if ($already) {
+                abort_unless($already === count($d['items']), 409, 'This receipt key was already used for different lines.');
+                return $order->fresh()->load(['supplier', 'location', 'items.product']);
+            }
+            abort_unless($order->version === (int) $d['version'], 409, 'Purchase order changed. Refresh before receiving goods.');
+            abort_unless(in_array($order->status, ['ordered', 'partially_received']), 422, 'Only an ordered purchase order can receive stock.');
+            $inventory = app(Inventory::class);
+            foreach ($d['items'] as $receipt) {
+                $line = $order->items->firstWhere('id', $receipt['id']);
+                abort_unless($line, 422, 'A receipt line is not part of this purchase order.');
+                abort_unless($receipt['quantity'] <= $line->ordered_quantity - $line->received_quantity, 422, 'Received quantity exceeds the outstanding order quantity.');
+                $product = $line->product;
+                $before = StockBalance::where('product_id', $product->id)->sum('on_hand');
+                $inventory->moveAt($product, $order->location_id, 'purchase_receipt', $receipt['quantity'], 0, 'po:'.$order->id.':receipt:'.$d['creation_key'].':'.$line->id, 'Purchase order '.$order->number, $actor, 'purchase_order', $order->id);
+                $lot = trim($receipt['lot_number'] ?? '') ?: $order->number.'-'.$line->id;
+                $batch = InventoryBatch::firstOrNew(['product_id' => $product->id, 'location_id' => $order->location_id, 'lot_number' => $lot]);
+                $batch->fill(['supplier_id' => $order->supplier_id, 'purchase_order_item_id' => $line->id, 'expires_on' => $receipt['expires_on'] ?? null, 'status' => 'available']);
+                $batch->received_quantity += $receipt['quantity'];
+                $batch->quantity_on_hand += $receipt['quantity'];
+                if ($batch->exists) $batch->version++;
+                $batch->save();
+                $line->received_quantity += $receipt['quantity'];
+                $line->save();
+                $newOnHand = $before + $receipt['quantity'];
+                $product->average_cost_minor = (int) round((($product->average_cost_minor * $before) + ($line->unit_cost_minor * $receipt['quantity'])) / max(1, $newOnHand));
+                $product->cost_minor = $line->unit_cost_minor;
+                $product->save();
+            }
+            $outstanding = $order->items()->whereColumn('received_quantity', '<', 'ordered_quantity')->exists();
+            $order->status = $outstanding ? 'partially_received' : 'received';
+            $order->invoice_status = $order->invoice_status === 'not_received' ? 'pending_verification' : $order->invoice_status;
+            $order->version++;
+            $order->save();
+            Audit::record('purchase_order.received', $order->shop_id, $actor, 'purchase_order', $order->id);
+            return $order->fresh()->load(['supplier', 'location', 'items.product']);
+        }, 3);
+    }
+
+    public function returnToSupplier(int $id, array $d, int $actor): PurchaseOrder
+    {
+        return DB::transaction(function () use ($id, $d, $actor) {
+            ShopLock::acquire();
+            $order = PurchaseOrder::with('items.product')->lockForUpdate()->findOrFail($id);
+            abort_unless($order->version === (int) $d['version'], 409, 'Purchase order changed. Refresh before returning stock.');
+            $inventory = app(Inventory::class);
+            foreach ($d['items'] as $return) {
+                $line = $order->items->firstWhere('id', $return['id']);
+                abort_unless($line, 422, 'A return line is not part of this purchase order.');
+                $batch = InventoryBatch::where('purchase_order_item_id', $line->id)->where('location_id', $order->location_id)->findOrFail($return['batch_id']);
+                abort_unless($return['quantity'] <= $line->received_quantity - $line->returned_quantity && $return['quantity'] <= $batch->quantity_on_hand, 422, 'Return quantity exceeds available received stock.');
+                $inventory->moveAt($line->product, $order->location_id, 'purchase_return', -$return['quantity'], 0, 'po:'.$order->id.':return:'.$d['creation_key'].':'.$line->id, $d['reason'], $actor, 'purchase_order', $order->id);
+                $batch->quantity_on_hand -= $return['quantity'];
+                $batch->version++;
+                $batch->save();
+                $line->returned_quantity += $return['quantity'];
+                $line->save();
+            }
+            $order->version++;
+            $order->save();
+            Audit::record('purchase_order.returned', $order->shop_id, $actor, 'purchase_order', $order->id);
+            return $order->fresh()->load(['supplier', 'location', 'items.product']);
+        }, 3);
+    }
+
+    public function createTransfer(array $d, int $actor): StockTransfer
+    {
+        return DB::transaction(function () use ($d, $actor) {
+            ShopLock::acquire();
+            abort_unless($d['from_location_id'] !== $d['to_location_id'], 422, 'Choose two different stock locations.');
+            $hash = hash('sha256', json_encode($d, JSON_THROW_ON_ERROR));
+            if ($old = StockTransfer::where('creation_key', $d['creation_key'])->first()) {
+                abort_unless(hash_equals($old->creation_hash, $hash), 409, 'This transfer key was already used with different details.');
+                return $old->load(['fromLocation', 'toLocation', 'items.product']);
+            }
+            StockLocation::where('active', true)->findOrFail($d['from_location_id']);
+            StockLocation::where('active', true)->findOrFail($d['to_location_id']);
+            $transfer = StockTransfer::create(['from_location_id' => $d['from_location_id'], 'to_location_id' => $d['to_location_id'], 'number' => 'TR-'.str_pad((string) ((int) StockTransfer::max('id') + 1), 6, '0', STR_PAD_LEFT), 'notes' => $d['notes'] ?? null, 'creation_key' => $d['creation_key'], 'creation_hash' => $hash, 'created_by' => $actor]);
+            foreach ($d['items'] as $line) {
+                Product::findOrFail($line['product_id']);
+                StockTransferItem::create(['stock_transfer_id' => $transfer->id, 'product_id' => $line['product_id'], 'quantity' => $line['quantity']]);
+            }
+            Audit::record('stock_transfer.created', $transfer->shop_id, $actor, 'stock_transfer', $transfer->id);
+            return $transfer->fresh()->load(['fromLocation', 'toLocation', 'items.product']);
+        }, 3);
+    }
+
+    public function transitionTransfer(int $id, array $d, int $actor): StockTransfer
+    {
+        return DB::transaction(function () use ($id, $d, $actor) {
+            ShopLock::acquire();
+            $transfer = StockTransfer::with('items.product')->lockForUpdate()->findOrFail($id);
+            abort_unless($transfer->version === (int) $d['version'], 409, 'Transfer changed. Refresh before continuing.');
+            $inventory = app(Inventory::class);
+            if ($d['action'] === 'dispatch') {
+                abort_unless($transfer->status === 'draft', 422, 'Only a draft transfer can be dispatched.');
+                foreach ($transfer->items as $line) $inventory->moveAt($line->product, $transfer->from_location_id, 'transfer_out', -$line->quantity, 0, 'transfer:'.$transfer->id.':dispatch:'.$line->id, 'Transfer '.$transfer->number.' dispatched', $actor, 'stock_transfer', $transfer->id);
+                $transfer->status = 'in_transit'; $transfer->dispatched_at = now();
+            } elseif ($d['action'] === 'receive') {
+                abort_unless($transfer->status === 'in_transit', 422, 'Only a dispatched transfer can be received.');
+                foreach ($transfer->items as $line) $inventory->moveAt($line->product, $transfer->to_location_id, 'transfer_in', $line->quantity, 0, 'transfer:'.$transfer->id.':receive:'.$line->id, 'Transfer '.$transfer->number.' received', $actor, 'stock_transfer', $transfer->id);
+                $transfer->status = 'received'; $transfer->received_at = now();
+            } else {
+                abort_unless($transfer->status === 'draft', 422, 'Only a draft transfer can be cancelled.');
+                $transfer->status = 'cancelled';
+            }
+            $transfer->version++;
+            $transfer->save();
+            Audit::record('stock_transfer.'.$d['action'], $transfer->shop_id, $actor, 'stock_transfer', $transfer->id);
+            return $transfer->fresh()->load(['fromLocation', 'toLocation', 'items.product']);
+        }, 3);
+    }
+
+    private function nextNumber(): string
+    {
+        return 'PO-'.str_pad((string) ((int) PurchaseOrder::max('id') + 1), 6, '0', STR_PAD_LEFT);
+    }
+}
