@@ -9,6 +9,7 @@ return new class extends Migration
 {
     public function up(): void
     {
+        if (! Schema::hasTable('suppliers')) {
         Schema::create('suppliers', function (Blueprint $t) {
             $t->id();
             $t->unsignedBigInteger('shop_id');
@@ -30,7 +31,11 @@ return new class extends Migration
             $t->unique(['shop_id', 'code'], 'supplier_shop_code_uq');
             $t->index(['shop_id', 'kind', 'active'], 'supplier_kind_active_ix');
         });
+        }
 
+        // MySQL auto-commits ALTER TABLE. Guard this block so a retry after an
+        // earlier migration failure resumes instead of attempting to add columns twice.
+        if (! Schema::hasColumn('stock_locations', 'code')) {
         Schema::table('stock_locations', function (Blueprint $t) {
             $t->dropUnique('stock_locations_shop_id_unique');
             $t->string('code', 40)->nullable()->after('shop_id');
@@ -51,11 +56,18 @@ return new class extends Migration
         Schema::table('stock_locations', function (Blueprint $t) {
             $t->string('code', 40)->nullable(false)->change();
         });
+        }
 
         Schema::table('stock_balances', function (Blueprint $t) {
-            $t->dropUnique('stock_balances_shop_id_product_id_unique');
+            // The old unique index is also the child-side index used by the
+            // existing (shop_id, product_id) -> products FK. MySQL therefore
+            // requires this left-prefix-compatible replacement before it can
+            // remove the old one.
             $t->unique(['shop_id', 'product_id', 'location_id'], 'stock_balance_product_location_uq');
             $t->index(['shop_id', 'location_id', 'product_id'], 'stock_balance_location_product_ix');
+        });
+        Schema::table('stock_balances', function (Blueprint $t) {
+            $t->dropUnique('stock_balances_shop_id_product_id_unique');
         });
 
         Schema::table('products', function (Blueprint $t) {
