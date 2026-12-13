@@ -82,6 +82,18 @@ class AdminWorkspaceTest extends TestCase
         (new WithTenant($shop->id, $admin->id))->handle(new \stdClass, fn () => $this->fail('Revoked administrator executed a tenant job.'));
     }
 
+    public function test_system_admin_can_access_procurement_added_after_the_original_workspace_grant(): void
+    {
+        $admin = User::factory()->create(['account_type' => 'admin', 'password' => 'TestingPassword123!']);
+        $shop = $this->shop('Procurement managed');
+        $this->login($admin);
+
+        $base = '/api/v1/admin/shops/'.$shop->id.'/workspace';
+        $this->getJson($base.'/suppliers')->assertOk();
+        $this->getJson($base.'/purchase-orders')->assertOk();
+        $this->getJson($base.'/stock-locations')->assertOk();
+    }
+
     public function test_shop_actor_cannot_use_admin_routes_and_worker_health_is_queue_specific(): void
     {
         $owner = User::factory()->create(['password' => 'TestingPassword123!']);
