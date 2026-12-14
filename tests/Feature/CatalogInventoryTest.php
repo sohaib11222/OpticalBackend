@@ -195,6 +195,20 @@ class CatalogInventoryTest extends TestCase
         $this->patchJson('/api/v1/products/'.$p['id'].'/status', ['version' => 1, 'status' => 'archived'])->assertConflict();
     }
 
+    public function test_product_csv_export_includes_the_current_inventory_summary(): void
+    {
+        $this->product();
+
+        $response = $this->getJson('/api/v1/record-output/products?purpose=export&from='.now()->toDateString().'&to='.now()->toDateString())
+            ->assertOk()
+            ->assertJsonPath('filename', 'products-'.now()->format('Y-m-d').'.csv');
+
+        $csv = $response->json('csv');
+        $this->assertStringContainsString('locations,on_hand,reserved,available,threshold', $csv);
+        $this->assertStringContainsString('Blue frame', $csv);
+        $this->assertStringContainsString(',5,0,5,1', $csv);
+    }
+
     public function test_currency_precision_limits_foreign_ids_and_backend_capabilities(): void
     {
         $this->settings('JPY')->assertOk();

@@ -29,7 +29,7 @@ class RecordOutputController extends Controller
         Access::require($module === 'files' ? 'files.read' : ($module === 'audit' ? 'audit.read' : $module.'.read'));
         [$query, $fields, $date] = match ($module) {
             'customers' => [Customer::query(), ['id', 'first_name', 'last_name', 'date_of_birth', 'phone', 'email', 'city', 'status'], 'created_at'],
-            'products' => [Product::query(), ['id', 'sku', 'name', 'brand', 'model', 'color', 'price_minor', 'currency', 'status'], 'created_at'],
+            'products' => [Product::query()->with(['category:id,name', 'balances.location:id,name,code']), ['id', 'sku', 'name', 'brand', 'model', 'color', 'price_minor', 'currency', 'status'], 'created_at'],
             'stock' => [StockBalance::query()->with('product:id,sku,name'), ['product_id', 'on_hand', 'reserved'], 'updated_at'],
             'orders' => [Order::query(), ['id', 'number', 'customer_id', 'status', 'total_minor', 'currency', 'created_at', 'fulfilled_at'], 'created_at'],
             'agenda' => [Appointment::query(), ['id', 'customer_id', 'title', 'starts_at', 'ends_at', 'timezone', 'status'], 'starts_at'],
@@ -60,6 +60,9 @@ class RecordOutputController extends Controller
         if ($module === 'stock') {
             $headers = [...$headers, 'sku', 'product_name', 'available'];
         }
+        if ($module === 'products') {
+            $headers = [...$headers, 'category', 'locations', 'on_hand', 'reserved', 'available', 'threshold'];
+        }
         if ($module === 'payments') {
             $headers = [...$headers, 'paid_minor', 'balance_minor', 'refund_due_minor', 'effective_status'];
         }
@@ -74,6 +77,13 @@ class RecordOutputController extends Controller
             }, $fields);
             if ($module === 'stock') {
                 $row = [...$row, $record->product?->sku, $record->product?->name, $record->on_hand - $record->reserved];
+            }
+            if ($module === 'products') {
+                $balances = $record->balances;
+                $onHand = $balances->sum('on_hand');
+                $reserved = $balances->sum('reserved');
+                $locations = $balances->map(fn ($balance) => $balance->location?->name ?: $balance->location?->code)->filter()->join(', ');
+                $row = [...$row, $record->category?->name, $locations, $onHand, $reserved, $onHand - $reserved, $record->low_stock_threshold];
             }
             if ($module === 'payments') {
                 $row = [...$row, ...array_values(app(Payments::class)->summary($record))];
