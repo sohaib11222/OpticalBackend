@@ -6,6 +6,7 @@ use App\Models\Customer;
 use App\Models\Role;
 use App\Models\Shop;
 use App\Models\ShopMembership;
+use App\Models\TerritoryCountry;
 use App\Models\TerritoryMunicipality;
 use App\Models\User;
 use App\Services\CustomerIdentity;
@@ -64,9 +65,11 @@ class CustomerProfileTest extends TestCase
         $this->assertDatabaseHas('territory_countries', ['code' => 'IT']);
         $this->getJson('/api/v1/territories/countries?query=it&limit=12')
             ->assertOk()->assertJsonPath('data.0.code', 'IT');
-        $this->getJson('/api/v1/territories/municipalities?query=ro&limit=12')
+        $this->getJson('/api/v1/territories/municipalities?country=IT&query=ro&limit=12')
             ->assertOk()->assertJsonPath('data.0.id', $municipality->id)
             ->assertJsonPath('data.0.province_code', 'RM');
+        $this->getJson('/api/v1/territories/municipalities?country=FR&query=pa&limit=12')
+            ->assertOk()->assertJsonCount(0, 'data');
         $fiscal = $this->postJson('/api/v1/customers/identity/fiscal-code', [
             'first_name' => 'Ada', 'last_name' => 'Lovelace', 'date_of_birth' => '1990-12-10',
             'sex' => 'female', 'birth_municipality_id' => $municipality->id,
@@ -84,6 +87,19 @@ class CustomerProfileTest extends TestCase
         ])->assertCreated()->assertJsonPath('data.fiscal_code', $fiscal)->assertJsonPath('data.birth_municipality.name', 'Roma')->json('data.id');
         $this->getJson('/api/v1/customers/'.$id)->assertOk()->assertJsonPath('data.billing_recipient_code', 'ABC1234');
         $this->postJson('/api/v1/customers', ['first_name' => 'Invalid', 'last_name' => 'Code', 'fiscal_code' => 'RSSMRA85T10A562A', 'creation_key' => (string) Str::uuid()])->assertUnprocessable()->assertJsonValidationErrors('fiscal_code');
+    }
+
+    public function test_country_dropdown_recovers_from_an_interrupted_country_seed(): void
+    {
+        $this->login($this->owner('country-catalogue@example.test'));
+        TerritoryCountry::query()->delete();
+
+        $this->getJson('/api/v1/territories/countries?query=italy')
+            ->assertOk()
+            ->assertJsonPath('data.0.code', 'IT')
+            ->assertJsonPath('data.0.name', 'Italy');
+
+        $this->assertDatabaseCount('territory_countries', 249);
     }
 
     public function test_customer_tax_code_is_derived_on_create_and_rederived_when_identity_changes(): void
@@ -123,6 +139,24 @@ class CustomerProfileTest extends TestCase
             'birth_country_code' => '', 'birth_municipality_id' => '', 'birth_province_code' => '',
             'residence_country_code' => '', 'residence_municipality_id' => '', 'residence_province_code' => '',
         ])->assertOk()->assertJsonCount(0, 'data');
+    }
+
+    public function test_foreign_customer_uses_the_selected_country_and_manual_locality_without_an_italian_municipality(): void
+    {
+        $this->login($this->owner('foreign-customer@example.test'));
+
+        $this->postJson('/api/v1/customers', [
+            'first_name' => 'Marie', 'last_name' => 'Durand', 'date_of_birth' => '1990-02-14', 'sex' => 'female',
+            'birth_country_code' => 'FR', 'birth_place' => 'Paris', 'city' => 'Paris', 'residence_country_code' => 'FR',
+            'creation_key' => (string) Str::uuid(),
+        ])->assertCreated()
+            ->assertJsonPath('data.birth_country_code', 'FR')
+            ->assertJsonPath('data.birth_municipality_id', null)
+            ->assertJsonPath('data.birth_place', 'Paris')
+            ->assertJsonPath('data.city', 'Paris')
+            // A country needs an approved Agenzia fiscal-place mapping before
+            // an Italian fiscal code can be automatically derived.
+            ->assertJsonPath('data.fiscal_code', null);
     }
 
     public function test_family_links_and_privacy_records_are_tenant_scoped_versioned_and_audited(): void
@@ -165,7 +199,7 @@ class CustomerProfileTest extends TestCase
             $command = app(SyncItalianMunicipalities::class);
             $command->setLaravel(app());
             $output = new BufferedOutput();
-            $exit = $command->run(new ArrayInput(['source' => $path, '--version' => 'test-catalogue']), $output);
+            $exit = $command->run(new ArrayInput(['source' => $path, '--catalogue-version' => 'test-catalogue']), $output);
             $this->assertSame(0, $exit, $output->fetch());
             $this->assertDatabaseHas('territory_municipalities', ['istat_code' => '058091', 'name' => 'Roma', 'cadastral_code' => 'H501', 'source_version' => 'test-catalogue']);
         } finally {

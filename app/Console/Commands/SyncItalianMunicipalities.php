@@ -5,18 +5,28 @@ namespace App\Console\Commands;
 use App\Models\TerritoryMunicipality;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 
 class SyncItalianMunicipalities extends Command
 {
-    protected $signature = 'territories:sync-istat {source? : Local XLSX path or HTTPS source} {--version= : Official catalogue publication/version label}';
+    private const DEFAULT_SOURCE = 'https://www.istat.it/storage/codici-unita-amministrative/Elenco-comuni-italiani.xlsx';
+
+    private const DEFAULT_VERSION = 'ISTAT current catalogue';
+
+    protected $signature = 'territories:sync-istat {source? : Local XLSX path or HTTPS source} {--catalogue-version= : Official catalogue publication/version label}';
 
     protected $description = 'Refresh the local Italian municipality catalogue from the official ISTAT XLSX source.';
 
     public function handle(): int
     {
-        $source = $this->argument('source') ?: config('territories.istat_municipalities_url');
+        if (! Schema::hasTable('territory_municipalities')) {
+            $this->error('The territory municipality table is missing. Run `php artisan migrate` before syncing the ISTAT catalogue.');
+
+            return self::FAILURE;
+        }
+        $source = $this->argument('source') ?: config('territories.istat_municipalities_url') ?: self::DEFAULT_SOURCE;
         $path = null;
         try {
             $path = $this->localPath($source);
@@ -37,7 +47,7 @@ class SyncItalianMunicipalities extends Command
             if ($columns['istat_code'] === null || $columns['name'] === null) {
                 throw new \RuntimeException('The official workbook does not expose recognizable municipality code and name columns.');
             }
-            $version = $this->option('version') ?: config('territories.istat_source_version');
+            $version = $this->option('catalogue-version') ?: config('territories.istat_source_version') ?: self::DEFAULT_VERSION;
             $records = [];
             foreach ($rows as $row) {
                 $code = trim((string) ($row[$columns['istat_code']] ?? ''));

@@ -13,7 +13,9 @@ use App\Services\CustomerRegistry;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Rule;
+use Symfony\Component\Intl\Countries;
 
 class CustomerProfileController extends Controller
 {
@@ -28,6 +30,7 @@ class CustomerProfileController extends Controller
     public function countries(Request $request)
     {
         Gate::authorize('viewAny', Customer::class);
+        $this->ensureCountryCatalogue();
         $data = $request->validate(['query' => 'nullable|string|max:100', 'limit' => 'nullable|integer|min:1|max:100']);
         $query = TerritoryCountry::query();
         if ($term = trim((string) ($data['query'] ?? ''))) {
@@ -36,13 +39,27 @@ class CustomerProfileController extends Controller
             });
         }
 
-        return ['data' => $query->orderBy('name')->limit($data['limit'] ?? 30)->get(['code', 'name'])];
+        return ['data' => $query
+            ->orderByRaw("CASE WHEN code = 'IT' THEN 0 ELSE 1 END")
+            ->orderBy('name')
+            ->limit($data['limit'] ?? 30)
+            ->get(['code', 'name'])];
     }
 
     public function municipalities(Request $request)
     {
         Gate::authorize('viewAny', Customer::class);
-        $data = $request->validate(['query' => 'nullable|string|max:100', 'active' => 'nullable|boolean', 'limit' => 'nullable|integer|min:1|max:100']);
+        $this->ensureCountryCatalogue();
+        $data = $request->validate([
+            'query' => 'nullable|string|max:100', 'active' => 'nullable|boolean', 'limit' => 'nullable|integer|min:1|max:100',
+            'country' => ['nullable', 'string', 'size:2', Rule::exists('territory_countries', 'code')],
+        ]);
+        // The maintained reference catalogue is the official Italian ISTAT
+        // municipality list. It must never be presented as a city list for a
+        // different country.
+        if (($data['country'] ?? 'IT') !== 'IT') {
+            return ['data' => []];
+        }
         $query = TerritoryMunicipality::query()->when(($data['active'] ?? true), fn ($q) => $q->where('active', true));
         if ($term = trim((string) ($data['query'] ?? ''))) {
             $query->where(function ($nested) use ($term) {
@@ -53,6 +70,37 @@ class CustomerProfileController extends Controller
         }
 
         return ['data' => $query->orderBy('name')->limit($data['limit'] ?? 30)->get(['id', 'istat_code', 'name', 'province_code', 'region_name', 'cadastral_code'])];
+    }
+
+    /**
+     * A previous migration attempt can create the table before it reaches the
+     * country seed.  Repair only that incomplete reference-data state when a
+     * selector is actually used.  Existing approved fiscal-place mappings are
+     * deliberately not touched by the upsert.
+     */
+    private function ensureCountryCatalogue(): void
+    {
+        if (! Schema::hasTable('territory_countries') || TerritoryCountry::query()->count() >= 200) {
+            return;
+        }
+
+        $now = now();
+        $records = [];
+        foreach (Countries::getNames('en') as $code => $name) {
+            $records[] = [
+                'code' => $code,
+                'name' => $name,
+                'source' => 'ISO 3166-1 / Symfony Intl',
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+        }
+
+        TerritoryCountry::query()->upsert(
+            $records,
+            ['code'],
+            ['name', 'source', 'updated_at'],
+        );
     }
 
     public function fiscalCode(Request $request, CustomerIdentity $identity)
