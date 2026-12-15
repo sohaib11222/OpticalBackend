@@ -16,6 +16,21 @@ class CustomerRequest extends FormRequest
 
     protected function prepareForValidation(): void
     {
+        // Browser forms represent cleared optional controls as an empty string.
+        // Normalise them before Laravel applies integer/foreign-key rules so a
+        // customer may be saved before a municipality has been selected.
+        foreach ([
+            'date_of_birth', 'phone', 'email', 'street_address', 'city', 'postal_code', 'sex', 'title',
+            'fiscal_code', 'birth_country_code', 'birth_municipality_id', 'birth_place', 'birth_province_code',
+            'residence_country_code', 'residence_municipality_id', 'residence_province_code',
+            'billing_name', 'billing_fiscal_code', 'billing_vat_number', 'billing_pec', 'billing_recipient_code',
+            'billing_street_address', 'billing_city', 'billing_postal_code', 'billing_country_code',
+            'billing_municipality_id', 'billing_province_code',
+        ] as $field) {
+            if (is_string($this->input($field)) && trim($this->input($field)) === '') {
+                $this->merge([$field => null]);
+            }
+        }
         if (is_string($this->email)) {
             $this->merge(['email' => strtolower(trim($this->email))]);
         }

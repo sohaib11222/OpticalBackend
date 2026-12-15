@@ -62,6 +62,11 @@ class CustomerProfileTest extends TestCase
         $this->login($this->owner('profile@example.test'));
         $municipality = $this->municipality();
         $this->assertDatabaseHas('territory_countries', ['code' => 'IT']);
+        $this->getJson('/api/v1/territories/countries?query=it&limit=12')
+            ->assertOk()->assertJsonPath('data.0.code', 'IT');
+        $this->getJson('/api/v1/territories/municipalities?query=ro&limit=12')
+            ->assertOk()->assertJsonPath('data.0.id', $municipality->id)
+            ->assertJsonPath('data.0.province_code', 'RM');
         $fiscal = $this->postJson('/api/v1/customers/identity/fiscal-code', [
             'first_name' => 'Ada', 'last_name' => 'Lovelace', 'date_of_birth' => '1990-12-10',
             'sex' => 'female', 'birth_municipality_id' => $municipality->id,
@@ -107,6 +112,17 @@ class CustomerProfileTest extends TestCase
             'confirm_distinct' => true,
             'fiscal_code' => 'RSSMRA80A01H501U',
         ])->assertOk()->assertJsonPath('data.fiscal_code', $expected);
+    }
+
+    public function test_blank_optional_territory_controls_do_not_fail_customer_validation(): void
+    {
+        $this->login($this->owner('blank-territory-controls@example.test'));
+
+        $this->postJson('/api/v1/customers/duplicate-check', [
+            'first_name' => 'Ada', 'last_name' => 'Lovelace',
+            'birth_country_code' => '', 'birth_municipality_id' => '', 'birth_province_code' => '',
+            'residence_country_code' => '', 'residence_municipality_id' => '', 'residence_province_code' => '',
+        ])->assertOk()->assertJsonCount(0, 'data');
     }
 
     public function test_family_links_and_privacy_records_are_tenant_scoped_versioned_and_audited(): void
