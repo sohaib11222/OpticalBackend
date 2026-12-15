@@ -82,7 +82,10 @@ class CustomerIdentity
     private function namePart(string $value, bool $givenName): string
     {
         $ascii = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $value) ?: $value;
-        $letters = strtoupper(preg_replace('/[^A-Z]/', '', $ascii));
+        // Normalize case before discarding non-letters.  Applying the
+        // uppercase-only expression first would silently remove lower-case
+        // letters (for example, "Rossi" became "RXX").
+        $letters = preg_replace('/[^A-Z]/', '', strtoupper($ascii));
         $consonants = preg_replace('/[AEIOU]/', '', $letters);
         if ($givenName && strlen($consonants) >= 4) {
             return $consonants[0].$consonants[2].$consonants[3];

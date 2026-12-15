@@ -7,6 +7,7 @@ use App\Models\CustomerEvent;
 use App\Models\Shop;
 use App\Tenancy\TenantContext;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class CustomerRegistry
 {
@@ -40,6 +41,7 @@ class CustomerRegistry
                     $fields[$field] = $d[$field];
                 }
             }
+            $this->synchroniseFiscalCode($fields, $d, $id !== null);
             $custom = $this->customFields($d['custom_fields'] ?? []);
             $hash = hash('sha256', json_encode([$fields, $custom], JSON_THROW_ON_ERROR));
             if (! $id && ($previous = Customer::where('creation_key', $d['creation_key'])->first())) {
@@ -53,7 +55,7 @@ class CustomerRegistry
             }
             abort_if(! ($d['confirm_distinct'] ?? false) && $this->duplicates($fields, $id)->isNotEmpty(), 409, 'Possible duplicate customer. Review the matches and explicitly confirm that this is a distinct record.');
             $c->fill($fields);
-            if ($id) {
+            if ($id && ! ($d['replace_custom_fields'] ?? false)) {
                 // Imports only include non-empty additional values. Merge them
                 // so an update never erases an unrelated profile field.
                 $custom = array_replace($c->custom_fields ?? [], $custom);
@@ -78,6 +80,58 @@ class CustomerRegistry
 
             return [$c, true];
         }, 3);
+    }
+
+    /**
+     * A Codice Fiscale displayed on the customer profile is derived from the
+     * current identity details, never from a value typed into the web form.
+     *
+     * Imported and health-card values are retained when an identity is still
+     * incomplete.  If someone changes one of the inputs used to derive a
+     * complete code, an incomplete replacement clears the previous generated
+     * value instead of leaving an inaccurate code on the record.
+     *
+     * @param  array<string,mixed>  $fields
+     * @param  array<string,mixed>  $submitted
+     */
+    private function synchroniseFiscalCode(array &$fields, array $submitted, bool $isUpdate): void
+    {
+        $identityFields = ['first_name', 'last_name', 'date_of_birth', 'sex', 'birth_municipality_id', 'birth_country_code'];
+        $identityChanged = ! $isUpdate || collect($identityFields)->contains(fn (string $field) => array_key_exists($field, $submitted));
+
+        if (! $this->hasCompleteFiscalIdentity($fields)) {
+            // A newly created customer may have a valid health-card/imported
+            // value before all personal details are known. Keep that value.
+            // On an existing profile, however, changed identity inputs must
+            // never leave a now-stale generated code in place.
+            if ($isUpdate && $identityChanged) {
+                $fields['fiscal_code'] = null;
+            }
+
+            return;
+        }
+
+        try {
+            $fields['fiscal_code'] = app(CustomerIdentity::class)->generate($fields);
+        } catch (ValidationException) {
+            // A customer can still be registered while the official territory
+            // catalogue lacks a historical municipality/foreign-state mapping.
+            // Do not keep a code derived from stale identity details.
+            $fields['fiscal_code'] = null;
+        }
+    }
+
+    /** @param array<string,mixed> $fields */
+    private function hasCompleteFiscalIdentity(array $fields): bool
+    {
+        $sex = strtolower(trim((string) ($fields['sex'] ?? '')));
+        $hasPlace = ! empty($fields['birth_municipality_id']) || ! empty($fields['birth_country_code']);
+
+        return trim((string) ($fields['first_name'] ?? '')) !== ''
+            && trim((string) ($fields['last_name'] ?? '')) !== ''
+            && trim((string) ($fields['date_of_birth'] ?? '')) !== ''
+            && in_array($sex, ['female', 'f', 'male', 'm'], true)
+            && $hasPlace;
     }
 
     /** @return array<string,string> */

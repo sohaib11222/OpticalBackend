@@ -81,6 +81,34 @@ class CustomerProfileTest extends TestCase
         $this->postJson('/api/v1/customers', ['first_name' => 'Invalid', 'last_name' => 'Code', 'fiscal_code' => 'RSSMRA85T10A562A', 'creation_key' => (string) Str::uuid()])->assertUnprocessable()->assertJsonValidationErrors('fiscal_code');
     }
 
+    public function test_customer_tax_code_is_derived_on_create_and_rederived_when_identity_changes(): void
+    {
+        $this->login($this->owner('automatic-tax-code@example.test'));
+        $municipality = $this->municipality();
+        $identity = app(CustomerIdentity::class);
+        $mario = [
+            'first_name' => 'Mario', 'last_name' => 'Rossi', 'date_of_birth' => '1980-01-01',
+            'sex' => 'male', 'birth_municipality_id' => $municipality->id,
+        ];
+
+        // This is the worked example supplied with the client reference file.
+        $this->assertSame('RSSMRA80A01H501U', $identity->generate($mario));
+
+        $customer = $this->postJson('/api/v1/customers', $mario + [
+            'creation_key' => (string) Str::uuid(),
+            // A submitted value must not override the derived identity value.
+            'fiscal_code' => null,
+        ])->assertCreated()->assertJsonPath('data.fiscal_code', 'RSSMRA80A01H501U')->json('data');
+
+        $updatedIdentity = [...$mario, 'first_name' => 'Giuseppe'];
+        $expected = $identity->generate($updatedIdentity);
+        $this->patchJson('/api/v1/customers/'.$customer['id'], $updatedIdentity + [
+            'version' => $customer['version'],
+            'confirm_distinct' => true,
+            'fiscal_code' => 'RSSMRA80A01H501U',
+        ])->assertOk()->assertJsonPath('data.fiscal_code', $expected);
+    }
+
     public function test_family_links_and_privacy_records_are_tenant_scoped_versioned_and_audited(): void
     {
         $firstOwner = $this->owner('family@example.test');
