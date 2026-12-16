@@ -65,7 +65,7 @@ class CustomerIdentity
         if (! empty($data['birth_municipality_id'])) {
             $municipality = TerritoryMunicipality::findOrFail($data['birth_municipality_id']);
             if (! $municipality->cadastral_code) {
-                throw ValidationException::withMessages(['birth_municipality_id' => 'This municipality has no approved cadastral code yet. Refresh the official territory catalogue before generating the Codice Fiscale.']);
+                throw ValidationException::withMessages(['birth_municipality_id' => 'This municipality does not yet have a verified fiscal place code. Use a health-card scan or ask an administrator to review its historical municipality mapping.']);
             }
 
             return $municipality->cadastral_code;
