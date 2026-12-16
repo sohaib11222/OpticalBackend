@@ -115,6 +115,7 @@ class CustomerProfileController extends Controller
             'birth_country_code' => ['nullable', 'string', 'size:2', Rule::exists('territory_countries', 'code')],
         ]);
         abort_if(empty($data['birth_municipality_id']) && empty($data['birth_country_code']), 422, 'Select a birth municipality or country.');
+        abort_if(empty($data['birth_municipality_id']) && ($data['birth_country_code'] ?? null) === 'IT', 422, 'Select an Italian birth municipality before generating the Codice Fiscale.');
         // Legacy records can display Italy alongside their municipality, as in
         // the source customer screen.  The municipality is authoritative for
         // the fiscal-code place in that case. A foreign country and an Italian

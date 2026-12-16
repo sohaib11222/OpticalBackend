@@ -125,7 +125,12 @@ class CustomerRegistry
     private function hasCompleteFiscalIdentity(array $fields): bool
     {
         $sex = strtolower(trim((string) ($fields['sex'] ?? '')));
-        $hasPlace = ! empty($fields['birth_municipality_id']) || ! empty($fields['birth_country_code']);
+        // `IT` is the default UI country, not a fiscal place. The automatic
+        // calculation must wait for its selected municipality and verified
+        // cadastral code instead of attempting the foreign-country branch.
+        $hasItalianPlace = ! empty($fields['birth_municipality_id'])
+            && in_array(strtoupper((string) ($fields['birth_country_code'] ?? 'IT')), ['IT', ''], true);
+        $hasPlace = $hasItalianPlace;
 
         return trim((string) ($fields['first_name'] ?? '')) !== ''
             && trim((string) ($fields['last_name'] ?? '')) !== ''

@@ -75,6 +75,10 @@ class CustomerProfileTest extends TestCase
             'sex' => 'female', 'birth_municipality_id' => $municipality->id,
         ])->assertOk()->json('data.fiscal_code');
         $this->assertTrue(app(CustomerIdentity::class)->isValid($fiscal));
+        $this->postJson('/api/v1/customers/identity/fiscal-code', [
+            'first_name' => 'Ada', 'last_name' => 'Lovelace', 'date_of_birth' => '1990-12-10',
+            'sex' => 'female', 'birth_country_code' => 'IT',
+        ])->assertUnprocessable()->assertSee('Select an Italian birth municipality');
         $this->postJson('/api/v1/customers/identity/health-card', ['barcode' => '123 '.$fiscal.' 999'])->assertOk()->assertJsonPath('data.fiscal_code', $fiscal);
         $this->postJson('/api/v1/customers/identity/health-card', ['barcode' => 'not-a-health-card'])->assertUnprocessable()->assertJsonValidationErrors('barcode');
 
