@@ -71,6 +71,37 @@ class OpticalDictionary
             $text('observations', 'Examination observations', 5000, 'textarea');
         }
         if ($kind === 'optometry') {
+            // These fields are deliberately kept in the existing JSON clinical
+            // record.  They complete the single-prescription sheet without
+            // altering a finalized-record, order, or prescription contract.
+            foreach (['intermediate_pd_od' => 'Intermediate right half PD', 'intermediate_pd_os' => 'Intermediate left half PD', 'near_pd_od' => 'Near right half PD', 'near_pd_os' => 'Near left half PD'] as $key => $label) {
+                $number($key, $label, 25, 40, 'mm');
+            }
+            foreach (['ph_od' => 'Right horizontal prism', 'ph_os' => 'Left horizontal prism', 'pv_od' => 'Right vertical prism', 'pv_os' => 'Left vertical prism'] as $key => $label) {
+                $number($key, $label, 0, 99.99, 'prism diopters');
+            }
+            foreach (['ph_base_od' => 'Right horizontal prism base', 'ph_base_os' => 'Left horizontal prism base'] as $key => $label) {
+                $out[$key] = ['label' => $label, 'type' => 'select', 'options' => ['in', 'out']];
+            }
+            foreach (['pv_base_od' => 'Right vertical prism base', 'pv_base_os' => 'Left vertical prism base'] as $key => $label) {
+                $out[$key] = ['label' => $label, 'type' => 'select', 'options' => ['up', 'down']];
+            }
+            $number('va_natural_binocular', 'Natural binocular visual acuity', 0, 3, 'decimal');
+            $number('va_corrected_binocular', 'Corrected binocular visual acuity', 0, 3, 'decimal');
+            foreach (['distance_phoria_natural' => 'Distance phoria, natural', 'distance_phoria_corrected' => 'Distance phoria, corrected', 'near_phoria_natural' => 'Near phoria, natural', 'near_phoria_corrected' => 'Near phoria, corrected'] as $key => $label) {
+                $text($key, $label, 100);
+            }
+            $out['distance_dominance'] = ['label' => 'Distance ocular dominance', 'type' => 'select', 'options' => ['od', 'os', 'balanced']];
+            $out['near_dominance'] = ['label' => 'Near ocular dominance', 'type' => 'select', 'options' => ['od', 'os', 'balanced']];
+            $out['current_glasses'] = ['label' => 'Current glasses', 'type' => 'boolean'];
+            $text('prescribed_by', 'Prescribed by', 150);
+            $text('prescription_date', 'Prescription date', 10, 'date');
+            $text('checked_by', 'Checked by', 150);
+            $text('next_recall_1', 'Next recall', 10, 'date');
+            $text('next_recall_reason_1', 'Next recall reason', 255);
+            $text('next_recall_2', 'Second recall', 10, 'date');
+            $text('next_recall_reason_2', 'Second recall reason', 255);
+            $out['source'] = ['label' => 'Source', 'type' => 'select', 'options' => ['in_house', 'eye_doctor', 'previous_glasses']];
             $text('measurement_context', 'Measurement method / context', 2000, 'textarea');
         }
         if ($kind === 'contact_lens') {
@@ -128,6 +159,7 @@ class OpticalDictionary
             $rules['data.'.$key] = match ($field['type']) {
                 'number' => [$rule, $field['step'] === '1' ? 'integer' : 'numeric', 'between:'.$field['min'].','.$field['max'], 'decimal:0,2'],
                 'select' => [$rule, Rule::in($field['options'])],
+                'boolean' => [$rule, 'boolean'],
                 'date' => [$rule, 'date_format:Y-m-d'],
                 default => [$rule, 'string', 'max:'.$field['maxLength']]
             };

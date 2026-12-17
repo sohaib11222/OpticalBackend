@@ -101,6 +101,53 @@ class OpticalWorkflowTest extends TestCase
         $this->postJson($this->path('/'.$id.'/finalize'), ['version' => 1])->assertUnprocessable();
     }
 
+    public function test_optometry_single_prescription_fields_are_dictionary_backed_and_saved(): void
+    {
+        $definition = collect($this->getJson('/api/v1/optical/dictionary')->assertOk()->json('data'))->firstWhere('kind', 'optometry');
+        foreach (['intermediate_pd_od', 'near_pd_os', 'ph_od', 'pv_base_os', 'va_natural_binocular', 'distance_phoria_natural', 'distance_dominance', 'current_glasses', 'prescribed_by', 'next_recall_1', 'source'] as $field) {
+            $this->assertArrayHasKey($field, $definition['fields']);
+        }
+
+        $payload = $this->payload();
+        $payload['data'] = [
+            'od_sphere' => -1.25,
+            'od_cylinder' => -0.50,
+            'od_axis' => 90,
+            'os_sphere' => -1.00,
+            'os_cylinder' => -0.25,
+            'os_axis' => 80,
+            'pd_monocular_od' => 31.5,
+            'pd_monocular_os' => 31.0,
+            'intermediate_pd_od' => 31.0,
+            'intermediate_pd_os' => 30.5,
+            'near_pd_od' => 30.5,
+            'near_pd_os' => 30.0,
+            'ph_od' => 1.0,
+            'ph_base_od' => 'in',
+            'pv_os' => 0.5,
+            'pv_base_os' => 'down',
+            'va_natural_binocular' => 1.0,
+            'distance_phoria_natural' => '2 exo',
+            'distance_dominance' => 'od',
+            'current_glasses' => true,
+            'prescribed_by' => 'Dr Test',
+            'next_recall_1' => '2026-06-01',
+            'source' => 'eye_doctor',
+        ];
+
+        $this->postJson($this->path('/optometry'), $payload)
+            ->assertCreated()
+            ->assertJsonPath('data.data.current_glasses', true)
+            ->assertJsonPath('data.data.source', 'eye_doctor')
+            ->assertJsonPath('data.data.intermediate_pd_od', 31);
+
+        $payload['creation_key'] = (string) Str::uuid();
+        $payload['data']['source'] = 'unsupported';
+        $this->postJson($this->path('/optometry'), $payload)
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('data.source');
+    }
+
     public function test_optical_links_require_same_customer_and_finalized_prescription(): void
     {
         $rx = $this->postJson($this->path('/prescription'), $this->payload())->assertCreated()->json('data.id');
