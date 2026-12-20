@@ -24,9 +24,20 @@ class RecordOutputController extends Controller
 {
     public function output(Request $r, string $module)
     {
-        $d = $r->validate(['purpose' => 'required|in:export,print', 'customer_id' => 'nullable|integer|min:1', 'record_id' => 'nullable|integer|min:1', 'from' => 'nullable|date_format:Y-m-d', 'to' => 'nullable|date_format:Y-m-d|after_or_equal:from']);
+        $d = $r->validate(['purpose' => 'required|in:export,print', 'format' => 'nullable|in:json', 'customer_id' => 'nullable|integer|min:1', 'record_id' => 'nullable|integer|min:1', 'from' => 'nullable|date_format:Y-m-d', 'to' => 'nullable|date_format:Y-m-d|after_or_equal:from']);
         Access::require($module.'.'.$d['purpose']);
         Access::require($module === 'files' ? 'files.read' : ($module === 'audit' ? 'audit.read' : $module.'.read'));
+        if (($d['format'] ?? null) === 'json') {
+            abort_unless($module === 'optical' && $d['purpose'] === 'export'
+                && isset($d['customer_id'], $d['record_id']), 422, 'Select one customer contact-lens record for JSON export.');
+            $customer = Customer::findOrFail($d['customer_id']);
+            $record = OpticalRecord::where('customer_id', $customer->id)->where('kind', 'contact_lens')->findOrFail($d['record_id']);
+            Audit::record('optical.export', app(TenantContext::class)->id(), $r->user()->id);
+            return [
+                'filename' => 'contact-lenses-'.$record->id.'.json',
+                'record' => $record->only(['id', 'kind', 'status', 'customer_id', 'recorded_on', 'practitioner', 'prescription_id', 'revision', 'data']),
+            ];
+        }
         [$query, $fields, $date] = match ($module) {
             'customers' => [Customer::query(), ['id', 'first_name', 'last_name', 'date_of_birth', 'phone', 'email', 'city', 'status'], 'created_at'],
             'products' => [Product::query()->with(['category:id,name', 'balances.location:id,name,code']), ['id', 'sku', 'name', 'brand', 'model', 'color', 'price_minor', 'currency', 'status'], 'created_at'],

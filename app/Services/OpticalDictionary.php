@@ -169,7 +169,14 @@ class OpticalDictionary
     public static function rules(string $kind, bool $final = false): array
     {
         $fields = self::fields($kind);
-        $rules = ['data' => ['required', 'array:'.implode(',', array_keys($fields))]];
+        $fieldKeys = array_keys($fields);
+        if ($kind === 'contact_lens') {
+            $fieldKeys[] = 'lens_workspace';
+        }
+        $rules = ['data' => ['required', 'array:'.implode(',', $fieldKeys)]];
+        if ($kind === 'contact_lens') {
+            $rules['data.lens_workspace'] = ['bail', 'nullable', 'string', LensWorkspace::validate(...)];
+        }
         foreach ($fields as $key => $field) {
             $rule = ($final && ($field['required'] ?? false)) ? 'required' : 'nullable';
             $rules['data.'.$key] = match ($field['type']) {

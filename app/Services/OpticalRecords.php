@@ -27,6 +27,11 @@ class OpticalRecords
             if ($id) {
                 abort_unless($record->status === 'draft', 409, 'Finalized records require an amendment.');
                 abort_unless($record->version === $d['version'], 409, 'This record changed. Reload before saving.');
+                // Older clients omit the workspace in their full draft payload.
+                if ($kind === 'contact_lens' && ! array_key_exists('lens_workspace', $payload['data'])
+                    && array_key_exists('lens_workspace', $record->data)) {
+                    $payload['data']['lens_workspace'] = $record->data['lens_workspace'];
+                }
                 $record->version++;
             }
             $this->validateSource($customer->id, $kind, $payload['source_record_id']);
