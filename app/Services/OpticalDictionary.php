@@ -67,6 +67,22 @@ class OpticalDictionary
             $text('expiry_date', 'Expiry date', 10, 'date');
         }
         if ($kind === 'examination') {
+            // Objective measurements remain independent from subjective refraction.
+            foreach (['autorefractor', 'retinoscopy_distance', 'retinoscopy_near'] as $method) {
+                foreach (['od', 'os'] as $eye) {
+                    $prefix = $method.'_'.$eye.'_';
+                    $label = ucfirst(str_replace('_', ' ', $method)).' '.strtoupper($eye).' ';
+                    $number($prefix.'sphere', $label.'sphere', -30, 30, 'D');
+                    $number($prefix.'cylinder', $label.'cylinder', -10, 10, 'D');
+                    $number($prefix.'axis', $label.'axis', 0, 180, 'degrees', '1');
+                    $number($prefix.'prism', $label.'prism', 0, 99.99, 'prism diopters');
+                    $out[$prefix.'base'] = ['label' => $label.'base', 'type' => 'select', 'options' => ['in', 'out', 'up', 'down']];
+                }
+            }
+            $number('near_pd_od', 'Near right half PD', 25, 40, 'mm');
+            $number('near_pd_os', 'Near left half PD', 25, 40, 'mm');
+            $number('va_natural_binocular', 'Uncorrected binocular visual acuity', 0, 3, 'decimal');
+            $number('va_corrected_binocular', 'Corrected binocular visual acuity', 0, 3, 'decimal');
             $text('reason_for_visit', 'Reason for visit', 2000, 'textarea');
             $text('observations', 'Examination observations', 5000, 'textarea');
         }
