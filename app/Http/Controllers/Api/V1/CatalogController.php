@@ -8,13 +8,15 @@ use App\Models\ProductCategory;
 use App\Models\StockBalance;
 use App\Models\StockMovement;
 use App\Services\Audit;
-use App\Services\FinancialVisibility;
 use App\Services\Commerce\Catalog;
 use App\Services\Commerce\Inventory;
 use App\Services\Commerce\ShopLock;
+use App\Services\Commerce\WarehouseProduct;
+use App\Services\FinancialVisibility;
 use App\Tenancy\TenantContext;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class CatalogController extends Controller
@@ -60,11 +62,13 @@ class CatalogController extends Controller
     public function index(Request $r)
     {
         $this->permit('products.read');
-        $d = $r->validate(['search' => 'nullable|string|max:150', 'category_id' => 'nullable|integer|min:1', 'status' => 'nullable|in:draft,active,archived', 'stock' => 'nullable|in:low,available,out', 'page' => 'nullable|integer|min:1', 'sort' => 'nullable|in:name,newest,price_asc,price_desc', 'per_page' => 'nullable|integer|min:1|max:100', 'family_id' => 'nullable|integer|min:1']);
+        $d = $r->validate(['search' => 'nullable|string|max:150', 'category_id' => 'nullable|integer|min:1', 'status' => 'nullable|in:draft,active,archived', 'stock' => 'nullable|in:low,available,out', 'page' => 'nullable|integer|min:1', 'sort' => 'nullable|in:name,newest,price_asc,price_desc', 'per_page' => 'nullable|integer|min:1|max:100', 'family_id' => 'nullable|integer|min:1',
+            'warehouse_category' => ['nullable', Rule::in(array_keys(WarehouseProduct::FIELDS))]]);
         if (! empty($d['category_id'])) {
             ProductCategory::findOrFail($d['category_id']);
         }
         $q = Product::with(['category', 'balance', 'balances.location', 'supplier:id,name,code', 'primaryImage', 'parentProduct:id,name,sku'])->when($d['status'] ?? null, fn ($q, $v) => $q->where('status', $v))->when($d['category_id'] ?? null, fn ($q, $v) => $q->where('category_id', $v));
+        $q->when($d['warehouse_category'] ?? null, fn ($q, $category) => $q->where('warehouse_category', $category));
         if (! empty($d['family_id'])) {
             $base = Product::findOrFail($d['family_id']);
             $family = $base->parent_product_id ?? $base->id;
@@ -73,7 +77,7 @@ class CatalogController extends Controller
         if (! empty($d['search'])) {
             $term = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], mb_strtolower($d['search'])).'%';
             $q->where(function ($q) use ($term) {
-                foreach (['name', 'sku', 'barcode', 'brand', 'model', 'color'] as $f) {
+                foreach (['name', 'sku', 'barcode', 'internal_code', 'internal_barcode', 'brand', 'model', 'color'] as $f) {
                     $q->orWhereRaw("LOWER($f) LIKE ? ESCAPE '!'", [$term]);
                 }
             });
@@ -96,16 +100,45 @@ class CatalogController extends Controller
     {
         $this->permit('products.read');
 
-        return ['data' => Product::with(['category', 'balance', 'balances.location', 'supplier:id,name,code', 'images', 'primaryImage', 'parentProduct:id,name,sku'])->findOrFail($id)];
+        $product = Product::with(['category', 'balance', 'balances.location', 'supplier:id,name,code', 'images', 'primaryImage', 'parentProduct:id,name,sku'])->findOrFail($id);
+        if ($product->supplier_id && FinancialVisibility::can(FinancialVisibility::COST) && app(TenantContext::class)->membership()->can('suppliers.read')) {
+            $today = now()->toDateString();
+            $product->supplier_list_price_minor = $product->priceListItems()
+                ->where('supplier_id', $product->supplier_id)->where('active', true)
+                ->where('currency', $product->currency)
+                ->where(fn ($q) => $q->whereNull('valid_from')->orWhere('valid_from', '<=', $today))
+                ->where(fn ($q) => $q->whereNull('valid_until')->orWhere('valid_until', '>=', $today))
+                ->value('cost_minor');
+        }
+
+        return ['data' => $product];
     }
 
     private function fields(Request $r, bool $editing = false): array
     {
-        if ($r->exists('cost')) {
+        if ($r->exists('cost') || $r->exists('minimum_selling_price')) {
             FinancialVisibility::require(FinancialVisibility::COST);
         }
 
-        return $r->validate(['name' => 'required|string|max:200', 'sku' => ['nullable', 'string', 'max:80', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]*$/'], 'barcode' => 'nullable|string|max:100', 'brand' => 'required|string|max:100', 'product_line' => 'nullable|string|max:100', 'model' => 'required|string|max:100', 'color' => 'required|string|max:80', 'material' => 'nullable|string|max:100', 'optical_attributes' => 'nullable|array', 'optical_attributes.*' => 'nullable|string|max:150', 'warranty_months' => 'nullable|integer|min:0|max:600', 'tags' => 'nullable|array|max:30', 'tags.*' => 'string|max:60', 'supplier_id' => 'nullable|integer|min:1', 'description' => 'nullable|string|max:10000', 'category_id' => 'required|integer|min:1', 'price' => 'required|string|max:24', 'cost' => 'nullable|string|max:24', 'low_stock_threshold' => 'required|integer|min:0|max:1000000', 'initial_quantity' => $editing ? 'prohibited' : 'required|integer|min:0|max:1000000', 'version' => $editing ? 'required|integer|min:1' : 'prohibited', 'creation_key' => $editing ? 'prohibited' : 'required|uuid', 'parent_product_id' => $editing ? 'prohibited' : 'nullable|integer|min:1', 'variation_attributes' => 'nullable|array:size,material,lens_width,bridge_width,temple_length,base_curve,diameter,power', 'variation_attributes.*' => 'nullable|string|max:100', 'status' => 'prohibited', 'shop_id' => 'prohibited', 'on_hand' => 'prohibited', 'reserved' => 'prohibited', 'currency' => 'prohibited', 'price_minor' => 'prohibited']);
+        return $r->validate(['name' => 'required|string|max:200', 'sku' => ['nullable', 'string', 'max:80', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]*$/'], 'barcode' => 'nullable|string|max:100', 'brand' => 'required|string|max:100', 'product_line' => 'nullable|string|max:100', 'model' => 'required|string|max:100', 'color' => 'required|string|max:80', 'material' => 'nullable|string|max:100', 'optical_attributes' => 'nullable|array', 'optical_attributes.*' => 'nullable|string|max:150', 'warranty_months' => 'nullable|integer|min:0|max:600', 'tags' => 'nullable|array|max:30', 'tags.*' => 'string|max:60', 'supplier_id' => 'nullable|integer|min:1', 'description' => 'nullable|string|max:10000', 'category_id' => 'required|integer|min:1', 'price' => 'required|string|max:24', 'cost' => 'nullable|string|max:24', 'low_stock_threshold' => 'required|integer|min:0|max:1000000', 'initial_quantity' => $editing ? 'prohibited' : 'required|integer|min:0|max:1000000', 'version' => $editing ? 'required|integer|min:1' : 'prohibited', 'creation_key' => $editing ? 'prohibited' : 'required|uuid', 'parent_product_id' => $editing ? 'prohibited' : 'nullable|integer|min:1', 'variation_attributes' => 'nullable|array:size,material,lens_width,bridge_width,temple_length,base_curve,diameter,power', 'variation_attributes.*' => 'nullable|string|max:100', 'status' => 'prohibited', 'shop_id' => 'prohibited', 'on_hand' => 'prohibited', 'reserved' => 'prohibited', 'currency' => 'prohibited', 'price_minor' => 'prohibited',
+            'warehouse_category' => ['nullable', Rule::in(array_keys(WarehouseProduct::FIELDS))],
+            'warehouse_attributes' => 'nullable|array|max:30',
+            'warehouse_attributes.*' => 'nullable|string|max:2000',
+            'max_stock_threshold' => 'nullable|integer|min:0|max:1000000',
+            'minimum_selling_price' => 'nullable|string|max:24',
+            'sale_price' => 'nullable|string|max:24',
+            'vat_rate' => ['nullable', 'string', 'regex:/^\d{1,3}(?:\.\d{1,2})?$/D', 'numeric', 'between:0,100'],
+            'front_image_id' => $editing ? 'nullable|integer|min:1' : 'prohibited',
+            'side_image_id' => $editing ? 'nullable|integer|min:1' : 'prohibited',
+            'internal_code' => 'prohibited',
+            'internal_barcode' => 'prohibited',
+            'supplier_list_price_minor' => 'prohibited',
+            'average_cost_minor' => 'prohibited',
+            'minimum_selling_price_minor' => 'prohibited',
+            'sale_price_minor' => 'prohibited',
+            'markup_percent' => 'prohibited',
+            'profit_margin_percent' => 'prohibited',
+        ]);
     }
 
     public function store(Request $r, Catalog $service)

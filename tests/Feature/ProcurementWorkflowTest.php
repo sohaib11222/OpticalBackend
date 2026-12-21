@@ -7,6 +7,8 @@ use App\Models\Shop;
 use App\Models\ShopMembership;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Str;
 use Tests\TestCase;
 
@@ -15,13 +17,16 @@ class ProcurementWorkflowTest extends TestCase
     use RefreshDatabase;
 
     private User $owner;
+
     private int $category;
 
     protected function setUp(): void
     {
         parent::setUp();
         $this->owner = User::factory()->create(['email' => 'procurement@example.test', 'password' => 'TestingPassword123!']);
-        $shop = new Shop(['name' => 'Procurement Optical']); $shop->status = 'active'; $shop->save();
+        $shop = new Shop(['name' => 'Procurement Optical']);
+        $shop->status = 'active';
+        $shop->save();
         ShopMembership::create(['shop_id' => $shop->id, 'user_id' => $this->owner->id, 'role_id' => Role::where('name', 'owner')->value('id')]);
         $this->postJson('/api/v1/auth/login', ['email' => $this->owner->email, 'password' => 'TestingPassword123!'])->assertOk();
         $settings = $this->getJson('/api/v1/shop/settings')->json('data.shop');
@@ -44,8 +49,25 @@ class ProcurementWorkflowTest extends TestCase
         $purchaseKey = (string) Str::uuid();
         $po = $this->postJson('/api/v1/purchase-orders', ['supplier_id' => $supplier['id'], 'location_id' => $receiving['id'], 'expected_on' => now()->addWeek()->toDateString(), 'creation_key' => $purchaseKey, 'items' => [['product_id' => $product['id'], 'quantity' => 10, 'unit_cost' => '11.50']]])->assertCreated()->assertJsonPath('data.status', 'draft')->json('data');
         $po = $this->postJson('/api/v1/purchase-orders/'.$po['id'].'/transition', ['action' => 'order', 'version' => $po['version']])->assertOk()->assertJsonPath('data.status', 'ordered')->json('data');
-        $receipt = ['version' => $po['version'], 'creation_key' => (string) Str::uuid(), 'items' => [['id' => $po['items'][0]['id'], 'quantity' => 6, 'lot_number' => 'LOT-DEC-01', 'expires_on' => now()->addYear()->toDateString()]]];
-        $po = $this->postJson('/api/v1/purchase-orders/'.$po['id'].'/receive', $receipt)->assertOk()->assertJsonPath('data.status', 'partially_received')->json('data');
+        $file = ['shop_id' => ShopMembership::where('user_id', $this->owner->id)->value('shop_id'), 'storage_key' => 'demo.pdf', 'filename' => 'demo.pdf', 'mime' => 'application/pdf', 'size' => 5, 'title' => 'Supplier delivery note', 'category' => 'supplier_receipt', 'scan_status' => 'pending'];
+        $fileId = DB::table('private_files')->insertGetId($file);
+        $other = new Shop(['name' => 'Unrelated Optical']);
+        $other->status = 'active';
+        $other->save();
+        $otherId = DB::table('private_files')->insertGetId(array_replace($file, ['shop_id' => $other->id, 'storage_key' => 'other.pdf', 'scan_status' => 'clean']));
+        $this->getJson('/api/v1/purchase-orders?receivable=1')->assertOk()->assertJsonPath('data.0.id', $po['id']);
+        $receipt = ['source_document_id' => $fileId, 'version' => $po['version'], 'creation_key' => (string) Str::uuid(), 'items' => [['id' => $po['items'][0]['id'], 'quantity' => 6, 'lot_number' => 'LOT-DEC-01', 'expires_on' => now()->addYear()->toDateString()]]];
+        $receiptUrl = '/api/v1/purchase-orders/'.$po['id'].'/receive';
+        $this->postJson($receiptUrl, $receipt)->assertUnprocessable();
+        $this->assertDatabaseCount('stock_movements', 0);
+        DB::table('private_files')->where('id', $fileId)->update(['scan_status' => 'clean']);
+        $this->postJson($receiptUrl, array_replace($receipt, ['source_document_id' => $otherId]))->assertNotFound();
+        $po = $this->postJson($receiptUrl, $receipt)->assertOk()->assertJsonPath('data.status', 'partially_received')->json('data');
+        $original = $receipt;
+        $receipt['items'][0]['lot_number'] = 'CONFLICT';
+        $this->postJson($receiptUrl, $receipt)->assertConflict();
+        $receipt = $original;
+        $this->assertDatabaseHas('stock_movements', ['quantity_delta' => 6, 'reason' => 'Purchase order '.$po['number'].' · Supplier document #'.$fileId.' · Lot LOT-DEC-01 · Expiry '.now()->addYear()->toDateString()]);
         $this->postJson('/api/v1/purchase-orders/'.$po['id'].'/receive', $receipt)->assertOk()->assertJsonPath('data.items.0.received_quantity', 6);
         $batch = $this->getJson('/api/v1/inventory/batches?product_id='.$product['id'])->assertOk()->assertJsonPath('data.0.lot_number', 'LOT-DEC-01')->json('data.0');
         $po = $this->postJson('/api/v1/purchase-orders/'.$po['id'].'/return', ['version' => $po['version'], 'creation_key' => (string) Str::uuid(), 'reason' => 'Damaged sealed package', 'items' => [['id' => $po['items'][0]['id'], 'batch_id' => $batch['id'], 'quantity' => 1]]])->assertOk()->assertJsonPath('data.items.0.returned_quantity', 1)->json('data');
@@ -56,5 +78,17 @@ class ProcurementWorkflowTest extends TestCase
         $this->assertSame(2, collect($balances)->where('location_id', $receiving['id'])->value('on_hand'));
         $this->assertSame(3, collect($balances)->where('location_id', $default['id'])->value('on_hand'));
         $this->assertDatabaseCount('stock_movements', 4); // receipt, return, transfer out and transfer in
+
+        // Ordinary file and receiving permissions must not expose supplier purchase prices.
+        $operator = User::factory()->create(['password' => 'TestingPassword123!']);
+        ShopMembership::create(['shop_id' => $file['shop_id'], 'user_id' => $operator->id, 'role_id' => Role::where('name', 'operator_warehouse')->value('id'), 'permission_overrides' => ['files.read' => true, 'files.write' => true]]);
+        Auth::forgetGuards();
+        $this->postJson('/api/v1/auth/login', ['email' => $operator->email, 'password' => 'TestingPassword123!'])->assertOk();
+        Auth::forgetGuards();
+        $this->getJson('/api/v1/documents')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/v1/documents/'.$fileId)->assertForbidden();
+        $this->getJson('/api/v1/documents/'.$fileId.'/preview')->assertForbidden();
+        $this->getJson('/api/v1/private-files/'.$fileId)->assertForbidden();
+        $this->postJson($receiptUrl, $original)->assertForbidden();
     }
 }

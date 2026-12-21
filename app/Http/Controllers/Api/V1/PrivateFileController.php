@@ -15,6 +15,7 @@ class PrivateFileController extends Controller
     {
         abort_unless($c->membership()->can('files.read'), 403);
         $f = PrivateFile::findOrFail($id);
+        $f->requireDocumentVisibility();
         abort_unless($f->scan_status === 'clean' && ! $f->archived_at, 409, 'This file is not available.');
         abort_unless(str_starts_with($f->storage_key, 'shops/'.$c->id().'/') && ! str_contains($f->storage_key, '..'), 404);
         abort_unless(Storage::disk('private')->exists($f->storage_key), 404);

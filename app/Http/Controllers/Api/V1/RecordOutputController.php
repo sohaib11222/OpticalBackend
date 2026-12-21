@@ -46,7 +46,7 @@ class RecordOutputController extends Controller
             'orders' => [Order::query(), ['id', 'number', 'customer_id', 'status', 'total_minor', 'currency', 'created_at', 'fulfilled_at'], 'created_at'],
             'agenda' => [Appointment::query(), ['id', 'customer_id', 'title', 'starts_at', 'ends_at', 'timezone', 'status'], 'starts_at'],
             'optical' => [OpticalRecord::query(), ['id', 'customer_id', 'kind', 'status', 'recorded_on', 'practitioner', 'revision', 'data'], 'recorded_on'],
-            'files' => [PrivateFile::query(), ['id', 'filename', 'mime', 'size', 'scan_status', 'created_at'], 'created_at'],
+            'files' => [PrivateFile::visibleDocumentMetadata(), ['id', 'filename', 'mime', 'size', 'scan_status', 'created_at'], 'created_at'],
             'payments' => [Receivable::query(), ['id', 'customer_id', 'reference', 'currency', 'amount_minor', 'due_on', 'status'], 'due_on'],
             'audit' => [AuditEvent::where('shop_id', app(TenantContext::class)->id())->with('actor:id,name'), ['id', 'actor_id', 'action', 'subject_type', 'subject_id', 'created_at'], 'created_at'],
             default => abort(404),

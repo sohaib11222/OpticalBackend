@@ -4,12 +4,14 @@ namespace Tests\Feature;
 
 use App\Models\Permission;
 use App\Models\Product;
+use App\Models\ProductImage;
 use App\Models\Role;
 use App\Models\Shop;
 use App\Models\ShopMembership;
 use App\Models\User;
 use App\Services\Commerce\Inventory;
 use App\Services\Files\FileScanner;
+use App\Services\Files\RemoteProductPhoto;
 use App\Tenancy\TenantContext;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -76,11 +78,65 @@ class CatalogInventoryTest extends TestCase
         return $this->postJson('/api/v1/products', $this->data($extra))->assertCreated()->json('data');
     }
 
+    public function test_warehouse_catalog_import_requires_review_and_preserves_stock(): void
+    {
+        $old = $this->product(['sku' => 'REVIEW-EXISTING']);
+        $file = UploadedFile::fake()->createWithContent('warehouse.csv',
+            "sku,name,category,brand,model,color,price,barcode,description\n".
+            "REVIEW-NEW,New frame,Frames,Demo,M-1,Black,59.00,,New item\n".
+            "REVIEW-EXISTING,Edited frame,Frames,Reference,Model One,Blue,109.00,,Product update\n".
+            "INVALID,No category,Missing category,Demo,M-2,Black,19.00,,No stock changes\n");
+        $preview = $this->post('/api/v1/warehouse/import/preview', ['file' => $file], ['Accept' => 'application/json'])
+            ->assertOk()
+            ->assertJsonPath('rows.0.action', 'create')
+            ->assertJsonPath('rows.1.action', 'update')
+            ->assertJsonCount(1, 'rows.2.errors')
+            ->json();
+        $this->assertDatabaseMissing('products', ['sku' => 'REVIEW-NEW']);
+        $path = '/api/v1/warehouse/import/commit';
+        $this->postJson($path, ['token' => $preview['token'], 'rows' => [2, 4]])->assertUnprocessable();
+        $this->assertDatabaseMissing('products', ['sku' => 'REVIEW-NEW']);
+        $this->postJson($path, ['token' => $preview['token'], 'rows' => [2, 3]])->assertOk()
+            ->assertJsonPath('created', 1)->assertJsonPath('updated', 1);
+        $this->postJson($path, ['token' => $preview['token'], 'rows' => [3, 2]])->assertOk()
+            ->assertJsonPath('created', 1)->assertJsonPath('updated', 1);
+        $this->assertDatabaseHas('products', ['sku' => 'REVIEW-NEW', 'price_minor' => 5900]);
+        $this->assertDatabaseHas('products', ['id' => $old['id'], 'name' => 'Edited frame', 'price_minor' => 10900]);
+        $this->assertDatabaseHas('stock_balances', ['product_id' => $old['id'], 'on_hand' => 5]);
+        $new = Product::withoutGlobalScopes()->where('sku', 'REVIEW-NEW')->firstOrFail();
+        $this->assertDatabaseHas('stock_balances', ['product_id' => $new->id, 'on_hand' => 0]);
+
+        $other = $this->owner('warehouse-import-isolation@example.test');
+        $this->login($other);
+        $this->postJson($path, ['token' => $preview['token'], 'rows' => [2, 3]])->assertConflict();
+    }
+
+    public function test_warehouse_xlsx_preserves_gtin_and_blocks_formula_rows(): void
+    {
+        $file = UploadedFile::fake()->create('warehouse.xlsx', 8, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        $book = new \PhpOffice\PhpSpreadsheet\Spreadsheet;
+        $sheet = $book->getActiveSheet();
+        $sheet->fromArray([
+            ['sku', 'name', 'category', 'brand', 'model', 'color', 'price', 'barcode', 'warehouse_category'],
+            ['XLSX-ONE', 'Demo one', 'Frames', 'Demo', 'X1', 'Blue', '19.00', null, 'optical_frames'],
+            ['XLSX-TWO', 'Formula row', 'Frames', 'Demo', 'X1', 'Black', '=2+2', null, 'optical_frames'],
+        ]);
+        $sheet->setCellValueExplicit('H2', '0001234567895', \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
+        (new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($book))->save($file->getPathname());
+        $book->disconnectWorksheets();
+        $preview = $this->post('/api/v1/warehouse/import/preview', ['file' => $file], ['Accept' => 'application/json'])
+            ->assertOk()->assertJsonPath('rows.0.errors', [])->json();
+        $this->assertNotEmpty($preview['rows'][1]['errors']);
+        $this->postJson('/api/v1/warehouse/import/commit', ['token' => $preview['token'], 'rows' => [2]])->assertOk();
+        $this->assertDatabaseHas('products', ['sku' => 'XLSX-ONE', 'barcode' => '0001234567895', 'warehouse_category' => 'optical_frames']);
+        $this->assertDatabaseMissing('products', ['sku' => 'XLSX-TWO']);
+    }
+
     public function test_url_photograph_import_is_scanned_before_it_is_available(): void
     {
         $product = $this->product();
         $photo = UploadedFile::fake()->image('external.png');
-        $this->mock(\App\Services\Files\RemoteProductPhoto::class)
+        $this->mock(RemoteProductPhoto::class)
             ->shouldReceive('download')->once()->with('https://example.test/photo.png')->andReturn($photo);
         $image = $this->postJson('/api/v1/products/'.$product['id'].'/images/from-url', [
             'url' => 'https://example.test/photo.png', 'upload_key' => (string) Str::uuid(),
@@ -116,17 +172,28 @@ class CatalogInventoryTest extends TestCase
         }
 
         $response->assertUnprocessable();
-        return \App\Models\ProductImage::withoutGlobalScope('shop')->where('product_id', $id)->latest('id')->value('id');
+
+        return ProductImage::withoutGlobalScope('shop')->where('product_id', $id)->latest('id')->value('id');
     }
 
     public function test_webp_is_scanned_and_normalized_to_png_for_publication(): void
     {
         $p = $this->product();
         $bitmap = imagecreatetruecolor(10, 10);
-        ob_start(); imagewebp($bitmap); $bytes = ob_get_clean(); imagedestroy($bitmap);
-        $scanner = new class implements FileScanner {
+        ob_start();
+        imagewebp($bitmap);
+        $bytes = ob_get_clean();
+        imagedestroy($bitmap);
+        $scanner = new class implements FileScanner
+        {
             public bool $called = false;
-            public function scan($stream): bool { $this->called = true; return true; }
+
+            public function scan($stream): bool
+            {
+                $this->called = true;
+
+                return true;
+            }
         };
         $this->app->instance(FileScanner::class, $scanner);
         $id = $this->postJson('/api/v1/products/'.$p['id'].'/images', [
@@ -135,7 +202,7 @@ class CatalogInventoryTest extends TestCase
         ])->assertCreated()->assertJsonPath('data.scan_status', 'clean')->json('data.id');
         $this->assertTrue($scanner->called);
         $this->get('/api/v1/catalog-images/'.$id)->assertOk()->assertHeader('Content-Type', 'image/png');
-        $image = \App\Models\ProductImage::withoutGlobalScope('shop')->where('shop_id', $this->owner->memberships()->first()->shop_id)->findOrFail($id);
+        $image = ProductImage::withoutGlobalScope('shop')->where('shop_id', $this->owner->memberships()->first()->shop_id)->findOrFail($id);
         $this->assertSame('image/png', getimagesizefromstring(Storage::disk('private')->get($image->display_key))['mime']);
     }
 
