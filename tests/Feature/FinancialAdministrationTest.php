@@ -39,6 +39,16 @@ class FinancialAdministrationTest extends TestCase
         $this->assertStringContainsString("'=BANK-1", $csv);
     }
 
+    public function test_manual_cash_movement_stores_normalized_amount_and_replays_once(): void
+    {
+        $payload = ['kind' => 'bank_movement', 'direction' => 'in', 'method' => 'bank_transfer', 'amount' => '47.25', 'occurred_on' => '2026-12-10', 'reference' => 'BANK-QA', 'reason' => 'Synthetic manual entry', 'creation_key' => (string) Str::uuid()];
+        $url = '/api/v1/administration/cash-movements';
+        $id = $this->postJson($url, $payload)->assertCreated()->assertJsonPath('data.amount_minor', 4725)->json('data.id');
+        $this->postJson($url, $payload)->assertCreated()->assertJsonPath('data.id', $id);
+        $this->assertDatabaseCount('cash_movements', 1);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.0.amount_minor', 4725);
+    }
+
     public function test_fiscal_number_is_immutable_and_provider_submission_is_fail_closed(): void
     {
         $draft = $this->postJson('/api/v1/administration/fiscal-documents', ['document_type' => 'invoice', 'amount' => '50.00', 'payload' => ['lines' => [['description' => 'Optical sale', 'amount' => '50.00']]]])->assertCreated()->json('data');
