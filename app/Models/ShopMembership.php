@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\AccessCatalog;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
@@ -11,11 +12,17 @@ class ShopMembership extends Model
 
     protected $guarded = ['id'];
 
-    protected $hidden = ['invitation_hash'];
+    protected $hidden = ['invitation_hash', 'operator_pin_hash'];
 
     protected function casts(): array
     {
         return ['permission_overrides' => 'array', 'version' => 'integer', 'invitation_expires_at' => 'datetime', 'invitation_accepted_at' => 'datetime'];
+    }
+
+    public function operatorName(): string
+    {
+        return $this->operator_first_name && $this->operator_last_name
+            ? $this->operator_first_name.' '.$this->operator_last_name : $this->user->name;
     }
 
     public function effectivePermissions(): array
@@ -29,6 +36,10 @@ class ShopMembership extends Model
             if ($allowed === true) {
                 $base[] = $name;
             }
+        }
+
+        if (! str_starts_with($this->role->name, 'operator_')) {
+            $base = AccessCatalog::inferredLegacyPermissions($base, $this->permission_overrides ?? []);
         }
 
         return array_values(array_unique($base));

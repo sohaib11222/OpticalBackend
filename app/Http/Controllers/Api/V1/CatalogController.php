@@ -8,6 +8,7 @@ use App\Models\ProductCategory;
 use App\Models\StockBalance;
 use App\Models\StockMovement;
 use App\Services\Audit;
+use App\Services\FinancialVisibility;
 use App\Services\Commerce\Catalog;
 use App\Services\Commerce\Inventory;
 use App\Services\Commerce\ShopLock;
@@ -100,6 +101,10 @@ class CatalogController extends Controller
 
     private function fields(Request $r, bool $editing = false): array
     {
+        if ($r->exists('cost')) {
+            FinancialVisibility::require(FinancialVisibility::COST);
+        }
+
         return $r->validate(['name' => 'required|string|max:200', 'sku' => ['nullable', 'string', 'max:80', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]*$/'], 'barcode' => 'nullable|string|max:100', 'brand' => 'required|string|max:100', 'product_line' => 'nullable|string|max:100', 'model' => 'required|string|max:100', 'color' => 'required|string|max:80', 'material' => 'nullable|string|max:100', 'optical_attributes' => 'nullable|array', 'optical_attributes.*' => 'nullable|string|max:150', 'warranty_months' => 'nullable|integer|min:0|max:600', 'tags' => 'nullable|array|max:30', 'tags.*' => 'string|max:60', 'supplier_id' => 'nullable|integer|min:1', 'description' => 'nullable|string|max:10000', 'category_id' => 'required|integer|min:1', 'price' => 'required|string|max:24', 'cost' => 'nullable|string|max:24', 'low_stock_threshold' => 'required|integer|min:0|max:1000000', 'initial_quantity' => $editing ? 'prohibited' : 'required|integer|min:0|max:1000000', 'version' => $editing ? 'required|integer|min:1' : 'prohibited', 'creation_key' => $editing ? 'prohibited' : 'required|uuid', 'parent_product_id' => $editing ? 'prohibited' : 'nullable|integer|min:1', 'variation_attributes' => 'nullable|array:size,material,lens_width,bridge_width,temple_length,base_curve,diameter,power', 'variation_attributes.*' => 'nullable|string|max:100', 'status' => 'prohibited', 'shop_id' => 'prohibited', 'on_hand' => 'prohibited', 'reserved' => 'prohibited', 'currency' => 'prohibited', 'price_minor' => 'prohibited']);
     }
 

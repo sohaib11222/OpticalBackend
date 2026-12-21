@@ -3,11 +3,18 @@
 namespace App\Models;
 
 use App\Models\Concerns\BelongsToShop;
+use App\Models\Concerns\HidesRestrictedFinancialFields;
+use App\Services\FinancialVisibility;
 use Illuminate\Database\Eloquent\Model;
 
 class Product extends Model
 {
-    use BelongsToShop;
+    use BelongsToShop, HidesRestrictedFinancialFields;
+
+    protected function restrictedFinancialFields(): array
+    {
+        return [FinancialVisibility::COST => ['cost_minor', 'average_cost_minor']];
+    }
 
     protected $guarded = ['id', 'shop_id'];
 

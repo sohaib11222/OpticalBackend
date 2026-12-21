@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\V1\AdminController;
 use App\Http\Controllers\Api\V1\AdminOperationsController;
 use App\Http\Controllers\Api\V1\AuthController;
+use App\Http\Controllers\Api\V1\OperatorController;
 use App\Http\Controllers\Api\V1\VistaAuthController;
 use App\Http\Middleware\AdminShopContext;
 use Illuminate\Http\Request;
@@ -36,6 +37,17 @@ Route::middleware('web')->prefix('v1')->group(function () {
             });
         });
     }
+    Route::prefix('auth/operators')->middleware(['auth:sanctum', 'session.valid', 'actor:shop', 'account.verified', 'tenant', \App\Http\Middleware\Vista360SubscriptionAccess::class])->group(function () {
+        Route::get('/', [OperatorController::class, 'index']);
+        Route::post('trust', [OperatorController::class, 'trust'])->middleware('throttle:operator-credentials')->block(10, 5);
+        Route::delete('trust', [OperatorController::class, 'endTrust'])->block(10, 5);
+        Route::post('switch', [OperatorController::class, 'switch'])->middleware('throttle:operator-credentials')->block(10, 5);
+        Route::put('pin', [OperatorController::class, 'pin'])->middleware('throttle:operator-credentials')->block(10, 5);
+    });
+    Route::middleware(['auth:sanctum', 'session.valid', 'actor:shop', 'account.verified', 'tenant', \App\Http\Middleware\Vista360SubscriptionAccess::class, 'throttle:operator-credentials'])->group(function () {
+        Route::post('employees/{id}/reset-pin', [\App\Http\Controllers\Api\V1\EmployeeController::class, 'resetPin'])->whereNumber('id');
+        Route::post('employees/{id}/reset-password', [\App\Http\Controllers\Api\V1\EmployeeController::class, 'resetPassword'])->whereNumber('id');
+    });
     Route::middleware(['auth:sanctum', 'session.valid', 'actor:shop', 'account.verified', 'tenant', \App\Http\Middleware\Vista360SubscriptionAccess::class, \App\Http\Middleware\WorkspaceAccess::class])->group(base_path('routes/workspace.php'));
 
     Route::prefix('admin')->middleware(['auth:sanctum', 'session.valid', 'actor:admin', 'account.verified'])->group(function () {

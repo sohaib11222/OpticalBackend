@@ -9,6 +9,7 @@ use App\Http\Requests\Auth\PasswordRequest;
 use App\Http\Requests\Auth\RegisterRequest;
 use App\Http\Resources\SessionResource;
 use App\Models\AccountPasswordChangeCode;
+use App\Models\OperatorWorkstation;
 use App\Models\Role;
 use App\Models\Shop;
 use App\Models\ShopMembership;
@@ -16,6 +17,7 @@ use App\Models\User;
 use App\Notifications\VerifyPasswordChangeCode;
 use App\Services\Audit;
 use App\Services\EmailVerification;
+use App\Services\OperatorAccess;
 use App\Services\Sessions;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -31,11 +33,15 @@ class AuthController extends Controller
         return $r->is('api/v1/admin/*') ? 'admin' : 'shop';
     }
 
-    private function establish(Request $r, User $u): void
+    private function establish(Request $r, User $u, ?int $shopId = null): void
     {
+        if ($r->session()->has('operator_workstation_id')) {
+            $this->revokeWorkstation($r);
+            $r->session()->invalidate();
+        }
         Auth::guard('web')->login($u);
         $r->session()->regenerate();
-        $r->session()->put(['auth_version' => $u->auth_version, 'authenticated_at' => now()->timestamp, 'shop_id' => $u->memberships()->where('status', 'active')->value('shop_id')]);
+        $r->session()->put(['auth_version' => $u->auth_version, 'authenticated_at' => now()->timestamp, 'shop_id' => $shopId ?? $u->memberships()->where('status', 'active')->value('shop_id')]);
     }
 
     public function register(RegisterRequest $r)
@@ -60,18 +66,28 @@ class AuthController extends Controller
 
     public function login(LoginRequest $r)
     {
-        $u = User::where('email', $r->validated('email'))->first();
+        $membership = null;
+        if ($r->validated('username') !== null) {
+            $shopId = OperatorAccess::shopId($r->validated('store_code'));
+            $membership = ShopMembership::where('shop_id', $shopId)
+                ->where('operator_username', $r->validated('username'))->where('status', 'active')
+                ->whereHas('shop', fn ($q) => $q->whereIn('status', ['active', 'pending']))
+                ->with('user')->first();
+            $u = $membership?->user;
+        } else {
+            $u = User::where('email', $r->validated('email'))->first();
+        }
         // Always perform an expensive hash check; no role, existence or suspension disclosure.
         $hash = $u?->password ?? '$2y$12$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2uheWG/igi.';
-        $matches = Hash::check($r->validated('password'), $hash);
+        $matches = OperatorAccess::passwordMatches($r->validated('password'), $hash);
         if (! $u || ! $matches || $u->account_type !== $this->kind($r) || $u->status !== 'active') {
             throw ValidationException::withMessages(['email' => ['The credentials are invalid or the account is unavailable.']]);
         }
         if ($u->account_type === 'shop' && ! $u->memberships()->where('status', 'active')->whereHas('shop', fn ($q) => $q->whereIn('status', ['active', 'pending']))->exists()) {
             throw ValidationException::withMessages(['email' => ['The credentials are invalid or the account is unavailable.']]);
         }
-        $this->establish($r, $u);
-        Audit::record('account.login', null, $u->id);
+        $this->establish($r, $u, $membership?->shop_id);
+        Audit::record('account.login', $membership?->shop_id, $u->id);
 
         return new SessionResource($u);
     }
@@ -84,11 +100,21 @@ class AuthController extends Controller
     public function logout(Request $r)
     {
         Audit::record('account.logout', null, $r->user()->id);
+        $this->revokeWorkstation($r);
         Auth::guard('web')->logout();
         $r->session()->invalidate();
         $r->session()->regenerateToken();
 
         return response()->noContent();
+    }
+
+    private function revokeWorkstation(Request $r): void
+    {
+        if ($r->session()->has('operator_workstation_id')) {
+            OperatorWorkstation::whereKey($r->session()->get('operator_workstation_id'))
+                ->where('generation', $r->session()->get('operator_workstation_generation'))
+                ->whereNull('revoked_at')->update(['revoked_at' => now()]);
+        }
     }
 
     public function forgot(Request $r)
@@ -113,6 +139,7 @@ class AuthController extends Controller
             DB::transaction(function () use ($u, $password) {
                 $u->password = $password;
                 $u->save();
+                $u->memberships()->update(['operator_pin_hash' => null]);
                 Sessions::revoke($u);
                 Audit::record('account.password_reset', null, $u->id);
             });
@@ -226,6 +253,7 @@ class AuthController extends Controller
             $u->password = $r->validated('password');
             $u->save();
             $code->forceFill(['used_at' => now()])->save();
+            $u->memberships()->update(['operator_pin_hash' => null]);
             Sessions::revoke($u);
             Audit::record('account.password_changed', null, $u->id);
         });

@@ -21,7 +21,10 @@ class Catalog
             $fields['sku'] = strtoupper(trim($fields['sku'] ?? ''));
             $fields['barcode'] = trim($fields['barcode'] ?? '') ?: null;
             $fields['price_minor'] = Money::parse($d['price'], $shop->currency);
-            $fields['cost_minor'] = Money::parse($d['cost'] ?? '0', $shop->currency);
+            // An edit without the optional cost field must not clear the stored cost.
+            if (! $id || array_key_exists('cost', $d)) {
+                $fields['cost_minor'] = Money::parse($d['cost'] ?? '0', $shop->currency);
+            }
             $fields['currency'] = $shop->currency;
             $fields['price_decimals'] = Money::precision($shop->currency);
             // Hash the requested SKU (including automatic mode), never a newly generated value.

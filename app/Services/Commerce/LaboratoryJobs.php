@@ -12,15 +12,23 @@ use App\Models\Supplier;
 use App\Services\Audit;
 use App\Services\CustomerRegistry;
 use App\Services\Communications\Messages;
+use App\Tenancy\TenantContext;
 use Illuminate\Support\Facades\DB;
 
 class LaboratoryJobs
 {
     public function details(LaboratoryJob $job): LaboratoryJob
     {
+        $membership = app(TenantContext::class)->current();
+        $restrictedOperator = str_starts_with($membership?->role?->name ?? '', 'operator_');
+
         return $job->load([
-            'customer:id,first_name,last_name,email,phone,status',
-            'order:id,number,status,currency,price_decimals,total_minor',
+            $restrictedOperator && ! $membership->can('customers.read')
+                ? 'customer:id,first_name,last_name'
+                : 'customer:id,first_name,last_name,email,phone,status',
+            $restrictedOperator && ! $membership->can('orders.read')
+                ? 'order:id,number,status'
+                : 'order:id,number,status,currency,price_decimals,total_minor',
             'laboratory:id,code,name,email,phone',
             'purchaseOrder:id,number,status,supplier_id,expected_on',
         ]);

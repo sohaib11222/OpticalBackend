@@ -10,6 +10,7 @@ use App\Models\PurchaseOrder;
 use App\Models\StockBalance;
 use App\Models\StockMovement;
 use App\Services\Commerce\SalesLedger;
+use App\Services\FinancialVisibility;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
@@ -40,18 +41,40 @@ class AnalyticsController extends Controller
         [$data, $from, $to] = $this->period($request);
         $orders = $this->fulfilled($from, $to);
         $orderIds = (clone $orders)->pluck('id');
+        $membership = app(TenantContext::class)->membership();
+        $turnover = FinancialVisibility::can(FinancialVisibility::TURNOVER);
+        $profitability = FinancialVisibility::canSeeProfitability();
         $ledger = \App\Models\SaleEntry::where('created_at', '>=', $from)->where('created_at', '<', $to);
-        $products = OrderItem::query()->join('orders', 'orders.id', '=', 'order_items.order_id')->whereIn('order_items.order_id', $orderIds)->selectRaw('order_items.product_id, order_items.name, order_items.sku, order_items.brand, SUM(order_items.quantity) as units, SUM(order_items.total_minor) as revenue_minor, SUM(order_items.quantity * order_items.unit_cost_minor) as cost_minor')->groupBy('order_items.product_id', 'order_items.name', 'order_items.sku', 'order_items.brand')->orderByDesc('revenue_minor')->limit(20)->get();
-        $brands = (clone $products)->groupBy(fn ($row) => $row->brand ?: 'Unbranded')->map(fn ($rows, $brand) => ['brand' => $brand, 'revenue_minor' => $rows->sum('revenue_minor'), 'units' => $rows->sum('units')])->sortByDesc('revenue_minor')->values();
-        $staff = (clone $orders)->selectRaw('orders.created_by, users.name, COUNT(*) as orders, SUM(orders.total_minor) as revenue_minor')->join('users', 'users.id', '=', 'orders.created_by')->groupBy('orders.created_by', 'users.name')->orderByDesc('revenue_minor')->get();
-        $inventory = Product::where('status', 'active')->with('category:id,name')->get()->map(function (Product $product) use ($from, $to) {
+        $groupedProducts = OrderItem::query()->join('orders', 'orders.id', '=', 'order_items.order_id')
+            ->whereIn('order_items.order_id', $orderIds)
+            ->selectRaw('order_items.product_id, order_items.name, order_items.sku, order_items.brand, SUM(order_items.quantity) as units')
+            ->groupBy('order_items.product_id', 'order_items.name', 'order_items.sku', 'order_items.brand')
+            ->orderByDesc($turnover ? 'revenue_minor' : 'units')->orderBy('order_items.name')->limit(20);
+        if ($turnover) {
+            $groupedProducts->selectRaw('SUM(order_items.total_minor) as revenue_minor');
+        }
+        if ($profitability) {
+            $groupedProducts->selectRaw('SUM(order_items.quantity * order_items.unit_cost_minor) as cost_minor');
+        }
+        $products = $groupedProducts->get();
+        $brands = $turnover ? (clone $products)->groupBy(fn ($row) => $row->brand ?: 'Unbranded')->map(fn ($rows, $brand) => ['brand' => $brand, 'revenue_minor' => $rows->sum('revenue_minor'), 'units' => $rows->sum('units')])->sortByDesc('revenue_minor')->values() : [];
+        $staff = $turnover ? (clone $orders)->selectRaw('orders.created_by, users.name, COUNT(*) as orders, SUM(orders.total_minor) as revenue_minor')->join('users', 'users.id', '=', 'orders.created_by')->groupBy('orders.created_by', 'users.name')->orderByDesc('revenue_minor')->get() : [];
+        $products = $products->map(fn ($row) => [
+            ...$row->only(['product_id', 'name', 'sku', 'brand', 'units']),
+            ...($turnover ? ['revenue_minor' => (int) $row->revenue_minor] : []),
+            ...($profitability ? [
+                'cost_minor' => (int) $row->cost_minor,
+                'profit_margin_minor' => (int) $row->revenue_minor - (int) $row->cost_minor,
+            ] : []),
+        ]);
+        $inventory = $membership->can('stock.read') ? Product::where('status', 'active')->with('category:id,name')->get()->map(function (Product $product) use ($from, $to) {
             $onHand = (int) StockBalance::where('product_id', $product->id)->sum('on_hand');
             $available = (int) StockBalance::where('product_id', $product->id)->sum(DB::raw('on_hand - reserved'));
             $sold = (int) StockMovement::where('product_id', $product->id)->where('kind', 'fulfilment')->where('created_at', '>=', $from)->where('created_at', '<', $to)->sum(DB::raw('-quantity_delta'));
             return ['product_id' => $product->id, 'sku' => $product->sku, 'name' => $product->name, 'category' => $product->category?->name, 'on_hand' => $onHand, 'available' => $available, 'sold_units' => $sold, 'turnover' => $onHand ? round($sold / max(1, $onHand), 2) : null, 'slow' => $onHand > 0 && $sold === 0];
-        });
-        $suppliers = PurchaseOrder::with('supplier:id,code,name')->where('created_at', '>=', $from)->where('created_at', '<', $to)->get()->groupBy('supplier_id')->map(function ($rows) { $supplier = $rows->first()->supplier; return ['supplier_id' => $supplier?->id, 'supplier' => $supplier?->name, 'purchase_orders' => $rows->count(), 'open_orders' => $rows->whereNotIn('status', ['received', 'cancelled'])->count()]; })->values();
+        }) : collect();
+        $suppliers = $membership->can('procurement.read') ? PurchaseOrder::with('supplier:id,code,name')->where('created_at', '>=', $from)->where('created_at', '<', $to)->get()->groupBy('supplier_id')->map(function ($rows) { $supplier = $rows->first()->supplier; return ['supplier_id' => $supplier?->id, 'supplier' => $supplier?->name, 'purchase_orders' => $rows->count(), 'open_orders' => $rows->whereNotIn('status', ['received', 'cancelled'])->count()]; })->values() : [];
 
-        return ['period' => ['from' => $data['from'], 'to' => $data['to']], 'summary' => SalesLedger::summary($ledger), 'products' => $products, 'brands' => $brands, 'staff' => $staff, 'inventory' => $inventory->sortByDesc('slow')->values(), 'suppliers' => $suppliers];
+        return ['period' => ['from' => $data['from'], 'to' => $data['to']], 'summary' => $turnover ? SalesLedger::summary($ledger) : [], 'products' => $products, 'brands' => $brands, 'staff' => $staff, 'inventory' => $inventory->sortByDesc('slow')->values(), 'suppliers' => $suppliers];
     }
 }

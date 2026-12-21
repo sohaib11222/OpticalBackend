@@ -11,6 +11,7 @@ use App\Models\StockTransfer;
 use App\Models\Supplier;
 use App\Models\SupplierPriceListItem;
 use App\Services\Audit;
+use App\Services\FinancialVisibility;
 use App\Services\Commerce\Money;
 use App\Services\Commerce\Procurement;
 use App\Services\Commerce\ShopLock;
@@ -33,6 +34,9 @@ class ProcurementController extends Controller
     public function saveSupplier(Request $r, ?int $id = null)
     {
         $this->permit('suppliers.write');
+        if ($r->exists('payment_terms')) {
+            FinancialVisibility::require(FinancialVisibility::ACCOUNTING);
+        }
         $d = $r->validate(['code' => 'required|string|max:40', 'name' => 'required|string|max:150', 'kind' => 'required|in:supplier,laboratory,carrier', 'vat_number' => 'nullable|string|max:32', 'tax_code' => 'nullable|string|max:32', 'contact_name' => 'nullable|string|max:120', 'email' => 'nullable|email|max:150', 'phone' => 'nullable|string|max:50', 'payment_terms' => 'nullable|string|max:120', 'address' => 'nullable|string|max:2000', 'active' => 'required|boolean', 'version' => $id ? 'required|integer|min:1' : 'prohibited']);
         return DB::transaction(function () use ($d, $id, $r) {
             ShopLock::acquire();
@@ -47,13 +51,16 @@ class ProcurementController extends Controller
 
     public function priceList(Request $r, int $supplier)
     {
-        $this->permit('suppliers.read'); Supplier::findOrFail($supplier);
+        $this->permit('suppliers.read');
+        FinancialVisibility::require(FinancialVisibility::COST);
+        Supplier::findOrFail($supplier);
         return SupplierPriceListItem::with('product:id,name,sku,brand')->where('supplier_id', $supplier)->orderBy('product_id')->paginate(100);
     }
 
     public function savePriceList(Request $r, int $supplier, ?int $id = null)
     {
         $this->permit('suppliers.write');
+        FinancialVisibility::require(FinancialVisibility::COST);
         $d = $r->validate(['product_id' => 'required|integer|min:1', 'supplier_sku' => 'nullable|string|max:100', 'cost' => 'required|string|max:24', 'valid_from' => 'nullable|date', 'valid_until' => 'nullable|date|after_or_equal:valid_from', 'active' => 'required|boolean']);
         return DB::transaction(function () use ($r, $supplier, $id, $d) {
             $shop = ShopLock::acquire(); Supplier::findOrFail($supplier); $product = Product::findOrFail($d['product_id']);
@@ -104,6 +111,7 @@ class ProcurementController extends Controller
     public function createPurchaseOrder(Request $r, Procurement $procurement)
     {
         $this->permit('procurement.write');
+        FinancialVisibility::require(FinancialVisibility::COST);
         $d = $r->validate(['supplier_id' => 'required|integer|min:1', 'location_id' => 'required|integer|min:1', 'expected_on' => 'nullable|date', 'notes' => 'nullable|string|max:4000', 'creation_key' => 'required|uuid', 'items' => 'required|array|min:1|max:100', 'items.*.product_id' => 'required|integer|min:1|distinct', 'items.*.quantity' => 'required|integer|min:1|max:1000000', 'items.*.unit_cost' => 'required|string|max:24']);
         return response()->json(['data' => $procurement->createPurchaseOrder($d, $r->user()->id)], 201);
     }
@@ -111,6 +119,9 @@ class ProcurementController extends Controller
     public function transitionPurchaseOrder(Request $r, Procurement $procurement, int $id)
     {
         $this->permit('procurement.write'); $d = $r->validate(['action' => 'required|in:order,cancel,verify_invoice', 'version' => 'required|integer|min:1', 'invoice_number' => 'required_if:action,verify_invoice|nullable|string|max:100', 'invoice_due_on' => 'nullable|date']);
+        if ($d['action'] === 'verify_invoice') {
+            FinancialVisibility::require(FinancialVisibility::ACCOUNTING);
+        }
         return ['data' => $procurement->transitionPurchaseOrder($id, $d, $r->user()->id)];
     }
 

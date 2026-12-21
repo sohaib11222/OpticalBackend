@@ -14,6 +14,7 @@ use App\Models\Receivable;
 use App\Models\StockBalance;
 use App\Services\Audit;
 use App\Services\Commerce\Money;
+use App\Services\FinancialVisibility;
 use App\Services\Operations\Access;
 use App\Services\Operations\Payments;
 use App\Tenancy\TenantContext;
@@ -50,6 +51,11 @@ class RecordOutputController extends Controller
             'audit' => [AuditEvent::where('shop_id', app(TenantContext::class)->id())->with('actor:id,name'), ['id', 'actor_id', 'action', 'subject_type', 'subject_id', 'created_at'], 'created_at'],
             default => abort(404),
         };
+        // Allow a receipt or a customer-specific order export without exposing a shop-wide monetary extract.
+        if ($module === 'orders' && empty($d['customer_id']) && empty($d['record_id'])
+            && ! FinancialVisibility::can(FinancialVisibility::TURNOVER)) {
+            $fields = array_values(array_diff($fields, ['total_minor']));
+        }
         if (! empty($d['customer_id'])) {
             Customer::findOrFail($d['customer_id']);
             abort_unless(in_array($module, ['customers', 'orders', 'agenda', 'optical', 'payments']), 422, 'This output does not support customer filtering.');
@@ -78,7 +84,7 @@ class RecordOutputController extends Controller
             $headers = [...$headers, 'paid_minor', 'balance_minor', 'refund_due_minor', 'effective_status'];
         }
         if ($module === 'audit') {
-            $headers[] = 'actor_name';
+            $headers = [...$headers, 'actor_name', 'target_operator_name'];
         }
         $rows = $records->map(function ($record) use ($fields, $module) {
             $row = array_map(function ($field) use ($record) {
@@ -100,7 +106,8 @@ class RecordOutputController extends Controller
                 $row = [...$row, ...array_values(app(Payments::class)->summary($record))];
             }
             if ($module === 'audit') {
-                $row[] = $record->actor?->name;
+                $row[] = $record->actor_name ?? $record->actor?->name;
+                $row[] = $record->target_operator_name;
             }
 
             return $row;

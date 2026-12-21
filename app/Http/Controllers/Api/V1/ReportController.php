@@ -12,6 +12,7 @@ use App\Models\Shop;
 use App\Models\StockBalance;
 use App\Services\Commerce\Money;
 use App\Services\Commerce\SalesLedger;
+use App\Services\FinancialVisibility;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
@@ -45,6 +46,7 @@ class ReportController extends Controller
     public function sales(Request $r)
     {
         $this->permit('reports.read');
+        FinancialVisibility::require(FinancialVisibility::TURNOVER);
         [$d,$shop,$from,$to] = $this->period($r);
         $q = $this->entries($d, $from, $to);
         $q->where('id', '<=', (clone $q)->max('id') ?? 0);
@@ -56,15 +58,16 @@ class ReportController extends Controller
     {
         $this->permit('reports.read');
         [$d,$shop,$from,$to] = $this->period($r);
+        $membership = app(TenantContext::class)->membership();
+        $canSeeTurnover = FinancialVisibility::can(FinancialVisibility::TURNOVER);
         // A common immutable-entry boundary keeps totals and trends aligned if a sale posts during this request.
-        $last = SaleEntry::max('id') ?? 0;
-        $q = $this->entries($d, $from, $to)->where('id', '<=', $last);
+        $q = $canSeeTurnover ? $this->entries($d, $from, $to)->where('id', '<=', SaleEntry::max('id') ?? 0) : null;
         $today = CarbonImmutable::now($shop->timezone)->startOfDay();
         $tomorrow = $today->addDay();
         $stock = StockBalance::query();
         $low = StockBalance::whereHas('product', fn ($p) => $p->where('status', 'active')->whereRaw('stock_balances.on_hand - stock_balances.reserved <= products.low_stock_threshold'));
         $daily = [];
-        $trendAvailable = (clone $q)->count() <= 50000;
+        $trendAvailable = $q !== null && (clone $q)->count() <= 50000;
         if ($trendAvailable) {
             for ($day = $from->setTimezone($shop->timezone); $day < $to; $day = $day->addDay()) {
                 $daily[$day->format('Y-m-d')] = ['date' => $day->format('Y-m-d'), 'sales_minor' => 0, 'reversals_minor' => 0, 'net_minor' => 0];
@@ -77,20 +80,41 @@ class ReportController extends Controller
             }
         }
 
-        return ['period' => ['from' => $d['from'], 'to' => $d['to'], 'timezone' => $shop->timezone], 'currency' => $shop->currency, 'price_decimals' => $shop->currency ? Money::precision($shop->currency) : 2, 'summary' => SalesLedger::summary($q), 'trend_available' => $trendAvailable, 'daily' => array_values($daily), 'counts' => [
-            'active_customers' => Customer::where('status', 'active')->count(), 'new_customers' => Customer::where('created_at', '>=', $from)->where('created_at', '<', $to)->count(),
-            'active_products' => Product::where('status', 'active')->count(), 'confirmed_orders' => Order::where('status', 'confirmed')->count(), 'draft_orders' => Order::where('status', 'draft')->count(),
-            'low_stock_products' => (clone $low)->count(), 'on_hand_units' => (int) (clone $stock)->sum('on_hand'), 'reserved_units' => (int) (clone $stock)->sum('reserved'),
-            'today_appointments' => Appointment::where('status', 'scheduled')->where('starts_at', '>=', $today->utc())->where('starts_at', '<', $tomorrow->utc())->count(),
-            'period_appointments' => Appointment::where('starts_at', '>=', $from)->where('starts_at', '<', $to)->count(),
-            'period_orders' => Order::where('created_at', '>=', $from)->where('created_at', '<', $to)->count(),
-        ], 'low_stock' => (clone $low)->with('product:id,name,sku,low_stock_threshold,status')->orderBy('product_id')->limit(10)->get(), 'recent_orders' => Order::with('customer:id,first_name,last_name')->orderByDesc('id')->limit(5)->get()];
+        $customers = $membership->can('customers.read');
+        $products = $membership->can('products.read');
+        $orders = $membership->can('orders.read');
+        $inventory = $membership->can('stock.read');
+        $calendar = $membership->can('agenda.read');
+
+        return ['period' => ['from' => $d['from'], 'to' => $d['to'], 'timezone' => $shop->timezone], 'currency' => $shop->currency, 'price_decimals' => $shop->currency ? Money::precision($shop->currency) : 2, 'summary' => $q !== null ? SalesLedger::summary($q) : [], 'trend_available' => $trendAvailable, 'daily' => array_values($daily), 'counts' => [
+            ...($customers ? [
+                'active_customers' => Customer::where('status', 'active')->count(),
+                'new_customers' => Customer::where('created_at', '>=', $from)->where('created_at', '<', $to)->count(),
+            ] : []),
+            ...($products ? ['active_products' => Product::where('status', 'active')->count()] : []),
+            ...($orders ? [
+                'confirmed_orders' => Order::where('status', 'confirmed')->count(),
+                'draft_orders' => Order::where('status', 'draft')->count(),
+                'period_orders' => Order::where('created_at', '>=', $from)->where('created_at', '<', $to)->count(),
+            ] : []),
+            ...($inventory ? [
+                'low_stock_products' => (clone $low)->count(),
+                'on_hand_units' => (int) (clone $stock)->sum('on_hand'),
+                'reserved_units' => (int) (clone $stock)->sum('reserved'),
+            ] : []),
+            ...($calendar ? [
+                'today_appointments' => Appointment::where('status', 'scheduled')->where('starts_at', '>=', $today->utc())->where('starts_at', '<', $tomorrow->utc())->count(),
+                'period_appointments' => Appointment::where('starts_at', '>=', $from)->where('starts_at', '<', $to)->count(),
+            ] : []),
+        ], 'low_stock' => $inventory ? (clone $low)->with('product:id,name,sku,low_stock_threshold,status')->orderBy('product_id')->limit(10)->get() : [],
+            'recent_orders' => $orders ? Order::with('customer:id,first_name,last_name')->orderByDesc('id')->limit(5)->get() : []];
     }
 
     public function export(Request $r)
     {
         $this->permit('reports.read');
         $this->permit('reports.export');
+        FinancialVisibility::require(FinancialVisibility::TURNOVER);
         [$d,$shop,$from,$to] = $this->period($r);
         $q = $this->entries($d, $from, $to);
         $last = (clone $q)->max('id') ?? 0;
