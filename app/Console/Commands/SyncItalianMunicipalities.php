@@ -38,22 +38,32 @@ class SyncItalianMunicipalities extends Command
             }
             $headers = array_map(fn ($value) => $this->normalise((string) $value), array_shift($rows));
             $columns = [
-                'istat_code' => $this->column($headers, ['codicecomuneformatonumerico', 'codicecomuneformatoalfanumerico', 'codiceistatcomune', 'codicecomune']),
+                'istat_code' => $this->column($headers, ['codicecomuneformatoalfanumerico', 'codicecomuneformatonumerico', 'codiceistatcomune', 'codicecomune']),
                 'name' => $this->column($headers, ['denominazioneitalianaestraniera', 'denominazioneinitaliano', 'denominazionecomune', 'denominazione']),
                 'province_code' => $this->column($headers, ['siglaautomobilistica', 'siglaprovincia']),
                 'region_name' => $this->column($headers, ['denominazioneregione', 'regione']),
-                'cadastral_code' => $this->column($headers, ['codicecatastale', 'codicecatastalecomune']),
+                'cadastral_code' => $this->column($headers, ['codicecatastaledelcomune', 'codicecatastale', 'codicecatastalecomune']),
             ];
             if ($columns['istat_code'] === null || $columns['name'] === null) {
                 throw new \RuntimeException('The official workbook does not expose recognizable municipality code and name columns.');
             }
             $version = $this->option('catalogue-version') ?: config('territories.istat_source_version') ?: self::DEFAULT_VERSION;
             $records = [];
+            $mapped = [];
+            $conflicts = 0;
+            $existing = TerritoryMunicipality::query()->get(['istat_code', 'cadastral_code'])->keyBy('istat_code');
             foreach ($rows as $row) {
                 $code = trim((string) ($row[$columns['istat_code']] ?? ''));
                 $name = trim((string) ($row[$columns['name']] ?? ''));
-                if ($code === '' || $name === '') {
+                if (! preg_match('/^\d{1,6}$/D', $code) || $name === '') {
                     continue;
+                }
+                $code = str_pad($code, 6, '0', STR_PAD_LEFT);
+                $legacyCode = (string) (int) $code;
+                // Retain existing IDs created by imports which preferred the
+                // numeric ISTAT column and lost leading zeros.
+                if (! $existing->has($code) && $existing->has($legacyCode)) {
+                    $code = $legacyCode;
                 }
                 $record = [
                     'istat_code' => $code,
@@ -65,19 +75,29 @@ class SyncItalianMunicipalities extends Command
                     'updated_at' => now(),
                     'created_at' => now(),
                 ];
-                if ($columns['cadastral_code'] !== null) {
-                    $record['cadastral_code'] = $this->value($row, $columns['cadastral_code'], 4);
+                $cadastral = strtoupper($this->value($row, $columns['cadastral_code'], 4) ?? '');
+                if (preg_match('/^[A-Z]\d{3}$/D', $cadastral)) {
+                    $previous = $existing->get($code)?->cadastral_code;
+                    if ($previous !== null && $previous !== $cadastral) {
+                        $conflicts++;
+                    } else {
+                        $mapped[] = $record + ['cadastral_code' => $cadastral, 'cadastral_source_version' => $version, 'cadastral_synced_at' => now()];
+                        continue;
+                    }
                 }
                 $records[] = $record;
             }
             foreach (array_chunk($records, 500) as $chunk) {
                 $update = ['name', 'province_code', 'region_name', 'active', 'source_version', 'updated_at'];
-                if ($columns['cadastral_code'] !== null) {
-                    $update[] = 'cadastral_code';
-                }
                 TerritoryMunicipality::query()->upsert($chunk, ['istat_code'], $update);
             }
-            $this->info('Synced '.count($records).' municipality rows from '.$source.'.');
+            foreach (array_chunk($mapped, 500) as $chunk) {
+                TerritoryMunicipality::query()->upsert($chunk, ['istat_code'], ['name', 'province_code', 'region_name', 'active', 'source_version', 'updated_at', 'cadastral_code', 'cadastral_source_version', 'cadastral_synced_at']);
+            }
+            $this->info('Synced '.(count($records) + count($mapped)).' municipality rows from '.$source.'.');
+            if ($conflicts) {
+                $this->warn($conflicts.' conflicting existing cadastral mappings were retained for review.');
+            }
             if ($columns['cadastral_code'] === null) {
                 $this->warn('The supplied ISTAT workbook does not contain cadastral codes. Fiscal-code generation will remain unavailable for municipalities until an approved cadastral mapping is supplied.');
             }
@@ -88,7 +108,7 @@ class SyncItalianMunicipalities extends Command
 
             return self::FAILURE;
         } finally {
-            if ($path && str_starts_with($path, sys_get_temp_dir())) {
+            if ($path && filter_var($source, FILTER_VALIDATE_URL) && str_starts_with($path, sys_get_temp_dir())) {
                 @unlink($path);
             }
         }

@@ -42,3 +42,15 @@ Unresolved conflicts are never matched by name or a province-wide substitution.
 The official workbook is used for verification and is not redistributed.
 https://www.istat.it/storage/codici-unita-amministrative/Elenco-comuni-italiani.xlsx
 SHA-256: 83842076860450f7e482daecea6b7a769f5f93d0bf5b0d48802b44896d7a26d5
+
+Offline fiscal municipality lookup:
+belfiore-2026-12-18.json contains 7,894 unique current municipality records,
+matched by exact ISTAT identity and unique Belfiore code in both Garda and
+the SHA-pinned official ISTAT workbook. Names derive from Garda; province
+and region labels are checked against the current official territorial data.
+The fifth array item is a conservative earliest date for the currently
+named place based on Garda's same-code name history, used only to prevent
+an inappropriate current-name fallback for historical births. The snapshot
+never manufactures a historical municipality and never overwrites an existing
+conflicting cadastral mapping. Rebuild deliberately with:
+python deploy/build-italian-fiscal.py <Garda ZIP> <ISTAT XLSX> resources/data/italian-cap/belfiore-2026-12-18.json

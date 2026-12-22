@@ -240,6 +240,35 @@ class CustomerProfileTest extends TestCase
         $this->postJson('/api/v1/customers/'.$customer.'/family', ['related_customer_id' => $relative, 'relationship' => 'attack'])->assertNotFound();
     }
 
+    public function test_current_istat_header_and_legacy_numeric_key_preserve_existing_id(): void
+    {
+        $legacy = TerritoryMunicipality::create([
+            'istat_code' => '58091', 'name' => 'Roma', 'province_code' => 'RM',
+            'active' => true, 'source_version' => 'numeric-column catalogue',
+        ]);
+        $spreadsheet = new Spreadsheet();
+        $spreadsheet->getActiveSheet()->fromArray([
+            ['Codice Comune formato numerico', 'Codice Comune formato alfanumerico', 'Denominazione (Italiana e straniera)', 'Sigla automobilistica', 'Denominazione Regione', 'Codice Catastale del Comune'],
+            [58091, '058091', 'Roma', 'RM', 'Lazio', 'H501'],
+            [15146, '015146', 'Milano', 'MI', 'Lombardia', 'F205'],
+        ]);
+        $path = tempnam(sys_get_temp_dir(), 'istat-test-').'.xlsx';
+        try {
+            (new Xlsx($spreadsheet))->save($path);
+            $command = app(SyncItalianMunicipalities::class);
+            $command->setLaravel(app());
+            $output = new BufferedOutput();
+            $exit = $command->run(new ArrayInput(['source' => $path, '--catalogue-version' => 'test-current-catalogue']), $output);
+            $this->assertSame(0, $exit, $output->fetch());
+            $this->assertDatabaseCount('territory_municipalities', 2);
+            $this->assertDatabaseHas('territory_municipalities', ['id' => $legacy->id, 'istat_code' => '58091', 'cadastral_code' => 'H501', 'cadastral_source_version' => 'test-current-catalogue']);
+            $this->assertDatabaseHas('territory_municipalities', ['istat_code' => '015146', 'cadastral_code' => 'F205']);
+            $this->assertFileExists($path);
+        } finally {
+            @unlink($path);
+        }
+    }
+
     public function test_official_catalogue_import_upserts_municipalities_with_cadastral_codes(): void
     {
         $spreadsheet = new Spreadsheet();

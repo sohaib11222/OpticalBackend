@@ -146,9 +146,9 @@ class CustomerProfileController extends Controller
     public function parseHealthCard(Request $request, CustomerIdentity $identity)
     {
         Gate::authorize('create', Customer::class);
-        $data = $request->validate(['barcode' => 'required|string|max:512']);
+        $data = $request->validate(['barcode' => 'required|string|max:512', 'date_of_birth' => 'nullable|date_format:Y-m-d|before_or_equal:today']);
 
-        return ['data' => $identity->decode($identity->parseHealthCard($data['barcode']))];
+        return ['data' => $identity->decode($identity->parseHealthCard($data['barcode']), $data['date_of_birth'] ?? null)];
     }
 
     public function family(int $customer)

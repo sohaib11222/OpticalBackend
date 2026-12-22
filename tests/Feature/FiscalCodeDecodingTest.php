@@ -95,7 +95,7 @@ class FiscalCodeDecodingTest extends TestCase
     {
         $this->travelTo(now()->setDate(2026, 12, 22)->startOfDay());
         $this->login();
-        $this->postJson(self::ENDPOINT, ['barcode' => 'RSSMRA80A01H502Z'])->assertOk()
+        $this->postJson(self::ENDPOINT, ['barcode' => 'RSSMRA80A01Y999X'])->assertOk()
             ->assertJsonPath('data.birth_municipality', null);
         $this->rome();
         $historical = $this->rome(['istat_code' => '900001', 'name' => 'Historic fixture', 'active' => false]);
@@ -113,6 +113,64 @@ class FiscalCodeDecodingTest extends TestCase
         $this->postJson(self::ENDPOINT, ['barcode' => 'RSSMRA80A01Z404R'])->assertOk()
             ->assertJsonPath('data.birth_country.code', 'US')
             ->assertJsonPath('data.birth_municipality', null);
+    }
+
+    public function test_verified_catalogue_decodes_unseeded_cities_and_retains_legacy_reference_id(): void
+    {
+        $this->travelTo(now()->setDate(2026, 12, 22)->startOfDay());
+        $this->login();
+        $legacy = TerritoryMunicipality::create([
+            'istat_code' => '15146', 'name' => 'Milano', 'province_code' => 'MI',
+            'region_name' => 'Lombardia', 'cadastral_code' => null, 'active' => true,
+            'source_version' => 'legacy numeric import',
+        ]);
+        foreach ([
+            ['RSSMRA80A01L219M', 'Torino', 'male', 'TO'],
+            ['RSSMRA80A41F839A', 'Napoli', 'female', 'NA'],
+            ['RSSMRA80A01D612Y', 'Firenze', 'male', 'FI'],
+            ['RSSMRA80A41A944M', 'Bologna', 'female', 'BO'],
+            ['RSSMRA80A01F205X', 'Milano', 'male', 'MI'],
+        ] as [$code, $name, $sex, $province]) {
+            $this->postJson(self::ENDPOINT, ['barcode' => $code])->assertOk()
+                ->assertJsonPath('data.sex', $sex)
+                ->assertJsonPath('data.date_of_birth', '1980-01-01')
+                ->assertJsonPath('data.birth_country.code', 'IT')
+                ->assertJsonPath('data.birth_municipality.name', $name)
+                ->assertJsonPath('data.birth_municipality.province_code', $province);
+        }
+        $this->postJson(self::ENDPOINT, ['barcode' => '123 rssmra80a01f205x 999'])->assertOk()
+            ->assertJsonPath('data.birth_municipality.id', $legacy->id);
+        $this->assertDatabaseCount('territory_municipalities', 5);
+        $this->assertDatabaseHas('territory_municipalities', ['id' => $legacy->id, 'istat_code' => '15146', 'cadastral_code' => 'F205']);
+        $this->assertDatabaseCount('customers', 0);
+    }
+
+    public function test_snapshot_does_not_guess_historical_name_or_overwrite_conflicting_code(): void
+    {
+        $this->travelTo(now()->setDate(2026, 12, 22)->startOfDay());
+        $this->login();
+        // Abano was renamed Abano Terme in 1924. The code alone does not fix the century.
+        $this->postJson(self::ENDPOINT, ['barcode' => 'RSSMRA02A01A001L'])->assertOk()
+            ->assertJsonPath('data.date_of_birth', null)
+            ->assertJsonPath('data.birth_municipality', null);
+        $this->postJson(self::ENDPOINT, ['barcode' => 'RSSMRA02A01A001L', 'date_of_birth' => '1999-01-01'])->assertOk()
+            ->assertJsonPath('data.date_of_birth', null)
+            ->assertJsonPath('data.birth_municipality', null);
+        $this->postJson(self::ENDPOINT, ['barcode' => 'RSSMRA02A01A001L', 'date_of_birth' => '2002-01-01'])->assertOk()
+            ->assertJsonPath('data.date_of_birth', '2002-01-01')
+            ->assertJsonPath('data.date_candidates', ['1902-01-01', '2002-01-01'])
+            ->assertJsonPath('data.birth_municipality.name', 'Abano Terme');
+        // Earlier date still must not match the newly repaired current row.
+        $this->postJson(self::ENDPOINT, ['barcode' => 'RSSMRA02A01A001L', 'date_of_birth' => '1902-01-01'])->assertOk()
+            ->assertJsonPath('data.birth_municipality', null);
+        $conflict = TerritoryMunicipality::create([
+            'istat_code' => '001272', 'name' => 'Torino', 'province_code' => 'TO',
+            'cadastral_code' => 'Y999', 'active' => true, 'source_version' => 'existing approved mapping',
+        ]);
+        $this->postJson(self::ENDPOINT, ['barcode' => 'RSSMRA80A01L219M'])->assertOk()
+            ->assertJsonPath('data.birth_municipality', null);
+        $this->assertDatabaseHas('territory_municipalities', ['id' => $conflict->id, 'cadastral_code' => 'Y999']);
+        $this->assertDatabaseCount('territory_municipalities', 2);
     }
 
     public function test_explicit_valid_code_is_retained_on_create_and_incomplete_update(): void

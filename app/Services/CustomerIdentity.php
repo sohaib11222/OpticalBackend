@@ -38,7 +38,7 @@ class CustomerIdentity
     }
 
     /** Decode a structurally valid personal CF using local territory mappings. */
-    public function decode(string $code): array
+    public function decode(string $code, ?string $dateHint = null): array
     {
         $code = strtoupper(trim($code));
         if (! $this->isValid($code)) {
@@ -46,6 +46,8 @@ class CustomerIdentity
         }
         $parts = $this->decodedParts($code);
         $dates = $this->candidateDates($parts);
+        $confirmedDate = $dateHint !== null && in_array($dateHint, $dates, true) ? $dateHint : null;
+        $lookupDates = $confirmedDate !== null ? [$confirmedDate] : $dates;
         $place = $parts['place'];
         $municipality = null;
         $country = null;
@@ -57,17 +59,22 @@ class CustomerIdentity
             }
         } else {
             // Historical mappings can share a cadastral code. Do not guess.
-            $matches = TerritoryMunicipality::where('cadastral_code', $place)
-                ->get(['id', 'istat_code', 'name', 'province_code', 'region_name', 'cadastral_code', 'active', 'valid_from', 'valid_to']);
+            $catalogue = app(ItalianFiscalMunicipalities::class);
+            $query = TerritoryMunicipality::where('cadastral_code', $place);
+            if (! $query->exists()) {
+                $catalogue->ensure($place, $lookupDates);
+            }
+            $matches = $query->get(['id', 'istat_code', 'name', 'province_code', 'region_name', 'cadastral_code', 'cadastral_source_version', 'active', 'valid_from', 'valid_to']);
             $compatible = fn ($row, $date) => (! $row->valid_from || $date >= $row->valid_from->format('Y-m-d'))
-                && (! $row->valid_to || $date <= $row->valid_to->format('Y-m-d'));
-            $possible = $matches->filter(fn ($row) => collect($dates)->contains(fn ($date) => $compatible($row, $date)));
-            if ($possible->count() === 1 && count($dates) > 0) {
+                && (! $row->valid_to || $date <= $row->valid_to->format('Y-m-d'))
+                && ($row->cadastral_source_version !== ItalianFiscalMunicipalities::VERSION || $catalogue->permitsDate($place, $date));
+            $possible = $matches->filter(fn ($row) => collect($lookupDates)->contains(fn ($date) => $compatible($row, $date)));
+            if ($possible->count() === 1 && count($lookupDates) > 0) {
                 $match = $possible->first();
                 if (($match->active || $match->valid_from || $match->valid_to)
-                    && collect($dates)->every(fn ($date) => $compatible($match, $date))) {
+                    && collect($lookupDates)->every(fn ($date) => $compatible($match, $date))) {
                     $municipality = $match->only(['id', 'istat_code', 'name', 'province_code', 'region_name', 'cadastral_code']);
-                    $country = TerritoryCountry::where('code', 'IT')->first(['code', 'name']);
+                    $country = TerritoryCountry::query()->firstOrCreate(['code' => 'IT'], ['name' => 'Italy', 'source' => 'ISO 3166-1 / Symfony Intl'])->only(['code', 'name']);
                 }
             }
         }
@@ -75,7 +82,7 @@ class CustomerIdentity
         return [
             'fiscal_code' => $code,
             'sex' => $parts['sex'],
-            'date_of_birth' => count($dates) === 1 ? $dates[0] : null,
+            'date_of_birth' => $confirmedDate ?? (count($dates) === 1 ? $dates[0] : null),
             'date_candidates' => $dates,
             'place_code' => $place,
             'birth_municipality' => $municipality,
