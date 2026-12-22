@@ -19,16 +19,102 @@ class CustomerIdentity
         'U' => 16, 'V' => 10, 'W' => 22, 'X' => 25, 'Y' => 24, 'Z' => 23,
     ];
 
+    // DM 23 December 1976, arts. 2, 5, 6, 7: omocodia substitutions
+    // are allowed only in numeric positions; checksum the actual code.
+    private const DIGITS = ['L' => '0', 'M' => '1', 'N' => '2', 'P' => '3', 'Q' => '4', 'R' => '5', 'S' => '6', 'T' => '7', 'U' => '8', 'V' => '9'];
+
+    private const CODE_PATTERN = '[A-Z]{6}[0-9LMNPQRSTUV]{2}[ABCDEHLMPRST][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z]';
+
     public function parseHealthCard(string $barcode): string
     {
         $scan = strtoupper(preg_replace('/\s+/', '', $barcode));
-        preg_match('/[A-Z]{6}[0-9]{2}[ABCDEHLMPRST][0-9]{2}[A-Z][0-9]{3}[A-Z]/', $scan, $match);
-        $code = $match[0] ?? '';
-        if (! $this->isValid($code)) {
-            throw ValidationException::withMessages(['barcode' => 'The scan does not contain a valid Italian Codice Fiscale. The raw barcode was not stored.']);
+        preg_match_all('/(?=('.self::CODE_PATTERN.'))/', $scan, $matches);
+        $codes = array_values(array_unique(array_filter($matches[1] ?? [], fn ($code) => $this->isValid($code))));
+        if (count($codes) !== 1) {
+            throw ValidationException::withMessages(['barcode' => 'Enter or scan one valid Italian Codice Fiscale. The raw barcode was not stored.']);
         }
 
-        return $code;
+        return $codes[0];
+    }
+
+    /** Decode a structurally valid personal CF using local territory mappings. */
+    public function decode(string $code): array
+    {
+        $code = strtoupper(trim($code));
+        if (! $this->isValid($code)) {
+            throw ValidationException::withMessages(['barcode' => 'Enter a valid Italian Codice Fiscale.']);
+        }
+        $parts = $this->decodedParts($code);
+        $dates = $this->candidateDates($parts);
+        $place = $parts['place'];
+        $municipality = null;
+        $country = null;
+        if (str_starts_with($place, 'Z')) {
+            // Foreign codes identify the state, never a foreign city.
+            $matches = TerritoryCountry::where('fiscal_code_place', $place)->where('code', '!=', 'IT')->get(['code', 'name']);
+            if ($matches->count() === 1) {
+                $country = $matches->first();
+            }
+        } else {
+            // Historical mappings can share a cadastral code. Do not guess.
+            $matches = TerritoryMunicipality::where('cadastral_code', $place)
+                ->get(['id', 'istat_code', 'name', 'province_code', 'region_name', 'cadastral_code', 'active', 'valid_from', 'valid_to']);
+            $compatible = fn ($row, $date) => (! $row->valid_from || $date >= $row->valid_from->format('Y-m-d'))
+                && (! $row->valid_to || $date <= $row->valid_to->format('Y-m-d'));
+            $possible = $matches->filter(fn ($row) => collect($dates)->contains(fn ($date) => $compatible($row, $date)));
+            if ($possible->count() === 1 && count($dates) > 0) {
+                $match = $possible->first();
+                if (($match->active || $match->valid_from || $match->valid_to)
+                    && collect($dates)->every(fn ($date) => $compatible($match, $date))) {
+                    $municipality = $match->only(['id', 'istat_code', 'name', 'province_code', 'region_name', 'cadastral_code']);
+                    $country = TerritoryCountry::where('code', 'IT')->first(['code', 'name']);
+                }
+            }
+        }
+
+        return [
+            'fiscal_code' => $code,
+            'sex' => $parts['sex'],
+            'date_of_birth' => count($dates) === 1 ? $dates[0] : null,
+            'date_candidates' => $dates,
+            'place_code' => $place,
+            'birth_municipality' => $municipality,
+            'birth_country' => $country,
+        ];
+    }
+
+    private function decodedParts(string $code): array
+    {
+        $year = (int) strtr(substr($code, 6, 2), self::DIGITS);
+        $month = array_search($code[8], self::MONTHS, true) + 1;
+        $encodedDay = (int) strtr(substr($code, 9, 2), self::DIGITS);
+        $female = $encodedDay > 40;
+
+        return [
+            'year' => $year, 'month' => $month, 'day' => $encodedDay - ($female ? 40 : 0),
+            'sex' => $female ? 'female' : 'male',
+            'place' => $code[11].strtr(substr($code, 12, 3), self::DIGITS),
+        ];
+    }
+
+    private function candidateDates(array $parts): array
+    {
+        $today = CarbonImmutable::today();
+        $dates = [];
+        // Modern CRM records from 1900 onward. Never choose between two
+        // possible centuries using an age heuristic.
+        for ($century = 1900; $century <= $today->year; $century += 100) {
+            $year = $century + $parts['year'];
+            if (! checkdate($parts['month'], $parts['day'], $year)) {
+                continue;
+            }
+            $date = sprintf('%04d-%02d-%02d', $year, $parts['month'], $parts['day']);
+            if ($date <= $today->format('Y-m-d')) {
+                $dates[] = $date;
+            }
+        }
+
+        return $dates;
     }
 
     public function generate(array $data): string
@@ -53,11 +139,13 @@ class CustomerIdentity
     public function isValid(string $code): bool
     {
         $code = strtoupper(trim($code));
-        if (! preg_match('/^[A-Z]{6}[0-9]{2}[ABCDEHLMPRST][0-9]{2}[A-Z][0-9]{3}[A-Z]$/', $code)) {
+        if (! preg_match('/^'.self::CODE_PATTERN.'$/D', $code)
+            || $this->controlCharacter(substr($code, 0, 15)) !== substr($code, 15, 1)) {
             return false;
         }
 
-        return $this->controlCharacter(substr($code, 0, 15)) === substr($code, 15, 1);
+        // A matching check character alone does not admit impossible dates.
+        return count($this->candidateDates($this->decodedParts($code))) > 0;
     }
 
     private function placeCode(array $data): string

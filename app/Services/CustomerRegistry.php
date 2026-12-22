@@ -43,7 +43,17 @@ class CustomerRegistry
             }
             $this->synchroniseFiscalCode($fields, $d, $id !== null);
             $custom = $this->customFields($d['custom_fields'] ?? []);
-            $hash = hash('sha256', json_encode([$fields, $custom], JSON_THROW_ON_ERROR));
+            // An explicit empty list means synchronized, not unknown.
+            // Preserve legacy creation hashes when the new field is omitted.
+            $overrides = $d['billing_sync_overrides'] ?? null;
+            if ($overrides !== null) {
+                sort($overrides, SORT_STRING);
+            }
+            $hashParts = [$fields, $custom];
+            if ($overrides !== null) {
+                $hashParts[] = $overrides;
+            }
+            $hash = hash('sha256', json_encode($hashParts, JSON_THROW_ON_ERROR));
             if (! $id && ($previous = Customer::where('creation_key', $d['creation_key'])->first())) {
                 abort_unless(hash_equals($previous->creation_hash, $hash), 409, 'This request key was already used with different details.');
 
@@ -61,11 +71,17 @@ class CustomerRegistry
                 $custom = array_replace($c->custom_fields ?? [], $custom);
             }
             $c->custom_fields = $custom ?: null;
+            if ($overrides !== null) {
+                $c->billing_sync_overrides = $overrides;
+            }
             $changed = $id
                 ? array_keys($c->getDirty())
                 : array_keys(array_filter($fields, fn ($value) => $value !== null && $value !== ''));
             if (! $id && $custom) {
                 $changed[] = 'custom_fields';
+            }
+            if (! $id && $overrides !== null) {
+                $changed[] = 'billing_sync_overrides';
             }
             $c->phone_normalized = preg_replace('/\D/', '', $fields['phone'] ?? '') ?: null;
             if (! $id) {
@@ -84,7 +100,8 @@ class CustomerRegistry
 
     /**
      * A Codice Fiscale displayed on the customer profile is derived from the
-     * current identity details, never from a value typed into the web form.
+     * current identity details by default. An explicitly entered or scanned
+     * valid code is retained when the caller opts in to preserving it.
      *
      * Imported and health-card values are retained when an identity is still
      * incomplete.  If someone changes one of the inputs used to derive a
@@ -96,6 +113,15 @@ class CustomerRegistry
      */
     private function synchroniseFiscalCode(array &$fields, array $submitted, bool $isUpdate): void
     {
+        if (($submitted['preserve_fiscal_code'] ?? false) && is_string($submitted['fiscal_code'] ?? null)
+            && app(CustomerIdentity::class)->isValid($submitted['fiscal_code'])) {
+            // An intentionally entered valid code (including omocodia) must
+            // survive incomplete/ambiguous DOB and manually edited details.
+            $fields['fiscal_code'] = strtoupper(trim($submitted['fiscal_code']));
+
+            return;
+        }
+
         $identityFields = ['first_name', 'last_name', 'date_of_birth', 'sex', 'birth_municipality_id', 'birth_country_code'];
         $identityChanged = ! $isUpdate || collect($identityFields)->contains(fn (string $field) => array_key_exists($field, $submitted));
 

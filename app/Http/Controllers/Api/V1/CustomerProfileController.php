@@ -148,7 +148,7 @@ class CustomerProfileController extends Controller
         Gate::authorize('create', Customer::class);
         $data = $request->validate(['barcode' => 'required|string|max:512']);
 
-        return ['data' => ['fiscal_code' => $identity->parseHealthCard($data['barcode'])]];
+        return ['data' => $identity->decode($identity->parseHealthCard($data['barcode']))];
     }
 
     public function family(int $customer)

@@ -49,7 +49,10 @@ class CustomerRequest extends FormRequest
     public function rules(): array
     {
         return self::fieldRules() + self::profileRules() + [
+            'billing_sync_overrides' => ['sometimes', 'array', 'list', 'max:8'],
+            'billing_sync_overrides.*' => ['required', 'string', 'distinct:strict', Rule::in(Customer::BILLING_SYNC_FIELDS)],
             'creation_key' => ($this->isMethod('post') && ! $this->is('*/duplicate-check') ? 'required' : 'sometimes').'|uuid', 'version' => $this->isMethod('patch') ? 'required|integer|min:1' : 'prohibited',
+            'preserve_fiscal_code' => 'sometimes|boolean',
             'confirm_distinct' => 'sometimes|boolean', 'custom_fields' => 'sometimes|array|max:20', 'custom_fields.*' => 'nullable|string|max:4096', 'replace_custom_fields' => 'sometimes|boolean', 'shop_id' => 'prohibited', 'status' => 'prohibited', 'source' => 'prohibited'];
     }
 
@@ -64,7 +67,7 @@ class CustomerRequest extends FormRequest
         $validator->after(function ($validator) {
             foreach (['fiscal_code', 'billing_fiscal_code'] as $field) {
                 $value = $this->input($field);
-                if ($value && ! app(CustomerIdentity::class)->isValid($value)) {
+                if ($value && (! is_string($value) || ! app(CustomerIdentity::class)->isValid($value))) {
                     $validator->errors()->add($field, 'Enter a valid Italian Codice Fiscale.');
                 }
             }
