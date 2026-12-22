@@ -32,3 +32,13 @@ TerritoryMunicipality::updateOrCreate(['istat_code' => '058091'], [
     'name' => 'Roma', 'province_code' => 'RM', 'region_name' => 'Lazio',
     'cadastral_code' => 'H501', 'active' => true, 'source_version' => 'e2e-fixture',
 ]);
+foreach ([
+    ['015146', 'Milano', 'MI', 'Lombardia', 'F205'],
+    ['083048', 'Messina', 'ME', 'Sicilia', 'F158'],
+    ['058039', 'Frascati', 'RM', 'Lazio', 'D773'],
+] as [$istat, $name, $province, $region, $cadastral]) {
+    TerritoryMunicipality::updateOrCreate(['istat_code' => $istat], [
+        'name' => $name, 'province_code' => $province, 'region_name' => $region,
+        'cadastral_code' => $cadastral, 'active' => true, 'source_version' => 'e2e-fixture',
+    ]);
+}
