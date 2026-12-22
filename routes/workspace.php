@@ -79,6 +79,7 @@ Route::patch('shop/settings', [ShopSettingsController::class, 'update']);
 Route::get('product-categories', [CatalogController::class, 'categories']);
 Route::post('product-categories', [CatalogController::class, 'categorySave']);
 Route::patch('product-categories/{id}', [CatalogController::class, 'categorySave'])->whereNumber('id');
+Route::post('warehouse/lenses/search', [\App\Http\Controllers\Api\V1\WarehouseLensController::class, 'search']);
 Route::get('products', [CatalogController::class, 'index']);
 Route::post('products', [CatalogController::class, 'store']);
 Route::get('products/{id}', [CatalogController::class, 'show'])->whereNumber('id');

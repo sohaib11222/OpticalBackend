@@ -16,7 +16,7 @@ final class WarehouseProduct
         'optical_frames' => self::FRAME,
         'sunglasses' => [...self::FRAME, 'lens_colour', 'polarisation'],
         'ophthalmic_lenses' => [...self::POWER, 'lens_type', 'refractive_index', 'coatings', 'photochromic'],
-        'contact_lenses' => [...self::POWER, 'base_curve', 'lenses_per_box'],
+        'contact_lenses' => [...self::POWER, 'base_curve', 'lenses_per_box', 'geometry', 'replacement_frequency', 'addition_grade'],
         'contact_lens_solutions' => ['volume', 'pack_size'],
         'accessories_spare_parts' => ['subcategory', 'pack_size'],
         'other_products' => [],
@@ -67,7 +67,7 @@ final class WarehouseProduct
     {
         $keys = ['colour_code', 'frame_size', 'bridge_size', 'temple_length', 'lens_colour', 'material',
             'polarisation', 'lens_type', 'refractive_index', 'sphere', 'cylinder', 'axis', 'addition',
-            'diameter', 'base_curve', 'coatings', 'photochromic', 'lenses_per_box', 'volume', 'pack_size'];
+            'diameter', 'base_curve', 'coatings', 'photochromic', 'lenses_per_box', 'volume', 'pack_size', 'geometry', 'replacement_frequency', 'addition_grade'];
         $identity = array_intersect_key($attributes ?? [], array_flip($keys));
         foreach ($identity as $key => &$value) {
             if (in_array($key, ['frame_size', 'bridge_size', 'temple_length', 'refractive_index', 'sphere', 'cylinder', 'axis', 'addition', 'diameter', 'base_curve', 'lenses_per_box', 'volume', 'pack_size'], true)) {
