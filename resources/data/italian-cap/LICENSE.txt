@@ -1,0 +1,44 @@
+Garda Informatica — Database Comuni Italiani
+https://www.gardainformatica.it/database-comuni-italiani
+Derived snapshot: 2026-12-18 (49b5e), csv/gi_comuni.csv and csv/gi_cap.csv
+https://www.gardainformatica.it/gi_db_comuni/gi_db_comuni-2026-12-18-49b5e.zip
+SHA-256: 527713cfb3870c13d0f36b72de66a355416e3cadb519aa2536859af0e7fb7216
+
+Copyright Garda Informatica
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+Renewal: obtain and review the vendor archive, update the pinned digest and
+version in deploy/build-italian-cap.py, run it against the local ZIP and pinned official ISTAT XLSX, verify
+coverage against the current official ISTAT catalogue and review single-CAP and
+multi-CAP cities before repinning ItalianPostalCodes.php. Never substitute a
+name-based match, ambiguous municipality or unsupported province. No runtime
+third-party lookup. This is a municipality-level reference, not street data.
+
+Coverage review: 7,894/7,894 active official ISTAT municipality identities
+matched against the workbook retrieved during this release. 7,870 matched
+directly by code and province. The 24 municipalities 119001 through 119024
+differ in province code (CI in ISTAT; SU in Garda), but individually share the
+same six-digit ISTAT code and exact Belfiore, which is unique in both files.
+The generated alias table checks each entry independently. A production row
+must remain active and have the exact matching Belfiore to use such an alias.
+Unresolved conflicts are never matched by name or a province-wide substitution.
+The official workbook is used for verification and is not redistributed.
+https://www.istat.it/storage/codici-unita-amministrative/Elenco-comuni-italiani.xlsx
+SHA-256: 83842076860450f7e482daecea6b7a769f5f93d0bf5b0d48802b44896d7a26d5

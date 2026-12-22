@@ -93,6 +93,56 @@ class CustomerProfileTest extends TestCase
         $this->postJson('/api/v1/customers', ['first_name' => 'Invalid', 'last_name' => 'Code', 'fiscal_code' => 'RSSMRA85T10A562A', 'creation_key' => (string) Str::uuid()])->assertUnprocessable()->assertJsonValidationErrors('fiscal_code');
     }
 
+
+    public function test_italian_municipalities_expose_only_exact_active_postal_codes(): void
+    {
+        $this->getJson('/api/v1/territories/municipalities?country=IT&query=058039')->assertUnauthorized();
+        $this->login($this->owner('postal-catalogue@example.test'));
+
+        foreach ([
+            ['058039', 'Frascati', 'RM', true],
+            ['017029', 'Brescia', 'BS', true],
+            ['017119', 'Nuvolento', 'MI', true],
+            ['058091', 'Old municipality', 'RM', false],
+            ['999999', 'Unmapped municipality', 'RM', true],
+        ] as [$istat, $name, $province, $active]) {
+            TerritoryMunicipality::create([
+                'istat_code' => $istat, 'name' => $name, 'province_code' => $province,
+                'active' => $active, 'source_version' => 'test-fixture',
+            ]);
+        }
+
+        $lookup = '/api/v1/territories/municipalities?country=IT&query=';
+        $this->getJson($lookup.'058039')->assertOk()->assertJsonPath('data.0.postal_codes', ['00044']);
+        $this->getJson($lookup.'017029')->assertOk()
+            ->assertJsonCount(15, 'data.0.postal_codes')->assertJsonPath('data.0.postal_codes.1', '25122');
+        $this->getJson($lookup.'017119')->assertOk()->assertJsonPath('data.0.postal_codes', []);
+        $this->getJson($lookup.'058091&active=0')->assertOk()->assertJsonPath('data.0.postal_codes', []);
+        $this->getJson($lookup.'999999')->assertOk()->assertJsonPath('data.0.postal_codes', []);
+        $this->getJson('/api/v1/territories/municipalities?country=FR&query=058039')->assertOk()->assertJsonCount(0, 'data');
+
+        $this->postJson('/api/v1/customers', [
+            'first_name' => 'Postal', 'last_name' => 'Review', 'creation_key' => (string) Str::uuid(),
+            'residence_country_code' => 'IT', 'residence_province_code' => 'RM', 'postal_code' => '00044',
+            'billing_postal_code' => '00001',
+        ])->assertCreated()->assertJsonPath('data.postal_code', '00044')->assertJsonPath('data.billing_postal_code', '00001');
+    }
+
+    public function test_a_verified_province_discrepancy_requires_exact_current_cadastral_identity(): void
+    {
+        $this->login($this->owner('province-crosswalk@example.test'));
+        $municipality = TerritoryMunicipality::create([
+            'istat_code' => '119001', 'name' => 'Buggerru', 'province_code' => 'CI',
+            'cadastral_code' => 'B250', 'active' => true, 'source_version' => 'test-fixture',
+        ]);
+        $lookup = '/api/v1/territories/municipalities?country=IT&query=119001';
+        $this->getJson($lookup)->assertOk()->assertJsonPath('data.0.postal_codes', ['09010']);
+        $municipality->update(['cadastral_code' => 'M270']);
+        $this->getJson($lookup)->assertOk()->assertJsonPath('data.0.postal_codes', []);
+        $municipality->update(['cadastral_code' => null]);
+        $this->getJson($lookup)->assertOk()->assertJsonPath('data.0.postal_codes', []);
+    }
+
     public function test_country_dropdown_recovers_from_an_interrupted_country_seed(): void
     {
         $this->login($this->owner('country-catalogue@example.test'));

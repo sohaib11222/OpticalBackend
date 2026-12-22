@@ -10,6 +10,7 @@ use App\Models\TerritoryCountry;
 use App\Models\TerritoryMunicipality;
 use App\Services\CustomerIdentity;
 use App\Services\CustomerRegistry;
+use App\Services\ItalianPostalCodes;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
@@ -46,7 +47,7 @@ class CustomerProfileController extends Controller
             ->get(['code', 'name'])];
     }
 
-    public function municipalities(Request $request)
+    public function municipalities(Request $request, ItalianPostalCodes $postalCodes)
     {
         Gate::authorize('viewAny', Customer::class);
         $this->ensureCountryCatalogue();
@@ -69,7 +70,21 @@ class CustomerProfileController extends Controller
             });
         }
 
-        return ['data' => $query->orderBy('name')->limit($data['limit'] ?? 30)->get(['id', 'istat_code', 'name', 'province_code', 'region_name', 'cadastral_code'])];
+        $municipalities = $query->orderBy('name')->limit($data['limit'] ?? 30)
+            ->get(['id', 'istat_code', 'name', 'province_code', 'region_name', 'cadastral_code', 'active']);
+
+        return ['data' => $municipalities->map(function (TerritoryMunicipality $municipality) use ($postalCodes) {
+            $attributes = $municipality->getAttributes();
+            unset($attributes['active']);
+            $attributes['postal_codes'] = $postalCodes->forMunicipality(
+                $municipality->istat_code,
+                $municipality->province_code,
+                $municipality->active,
+                $municipality->cadastral_code,
+            );
+
+            return $attributes;
+        })];
     }
 
     /**
