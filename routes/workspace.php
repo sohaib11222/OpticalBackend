@@ -232,3 +232,8 @@ Route::get('support/notifications', [SupportTicketController::class, 'notificati
 Route::post('support/notifications/{notification}/read', [SupportTicketController::class, 'readNotification'])->whereNumber('notification');
 
 Route::get('record-output/{module}', [RecordOutputController::class, 'output'])->whereIn('module', ['customers', 'products', 'stock', 'orders', 'agenda', 'optical', 'files', 'payments', 'audit']);
+
+// Approved purchasing and document workspaces.
+require __DIR__.'/supplier_deliveries.php';
+require __DIR__.'/supplier_invoices.php';
+require __DIR__.'/business_documents.php';

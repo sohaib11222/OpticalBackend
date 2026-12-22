@@ -23,10 +23,27 @@ class FinancialAdministration
         return ['paid_minor' => $paid, 'balance_minor' => $balance, 'effective_status' => $payable->status === 'void' ? 'void' : ($paid >= $payable->amount_minor ? 'paid' : ($paid ? 'partial' : 'open'))];
     }
 
+    public function payableProjection(Payable $payable): array
+    {
+        $data = $payable->toArray();
+        $invoice = DB::table('supplier_invoices')->where('shop_id', $payable->shop_id)->where('payable_id',$payable->id)->first(['id','number','invoice_date']);
+        if ($invoice) {
+            $data['supplier_invoice_id'] = $invoice->id;
+            $data['invoice_number'] = $invoice->number;
+            $data['invoice_date'] = $invoice->invoice_date;
+        }
+        return $data;
+    }
+
+    private function rejectLinkedPayable(Payable $payable): void
+    {
+        abort_if(DB::table('supplier_invoices')->where('shop_id',$payable->shop_id)->where('payable_id',$payable->id)->exists(),409,'This payable is linked to a supplier invoice. Use its supplier schedule.');
+    }
+
     public function payableDetail(Payable $payable): array
     {
         $payable->load(['supplier:id,code,name', 'purchaseOrder:id,reference,invoice_number', 'entries.actor:id,name']);
-        $data = $payable->toArray();
+        $data = $this->payableProjection($payable);
         // The optimistic-concurrency token is part of the public payable
         // contract even if a model serializer is customized later.
         $data['version'] = (int) $payable->version;
@@ -48,6 +65,7 @@ class FinancialAdministration
             }
             $payable = $id ? Payable::lockForUpdate()->findOrFail($id) : new Payable;
             if ($id) {
+                $this->rejectLinkedPayable($payable);
                 abort_unless($payable->version === (int) $data['version'], 409, 'Payable changed. Refresh before saving.');
                 abort_if($this->payableSummary($payable)['paid_minor'] > 0, 409, 'A payable with recorded payments cannot be edited. Add a correction instead.');
                 $payable->version++;
@@ -57,6 +75,10 @@ class FinancialAdministration
             }
             if (! empty($data['supplier_id'])) {
                 abort_unless(\App\Models\Supplier::find($data['supplier_id']), 422, 'Supplier was not found.');
+            }
+            if (!empty($data['supplier_id']) && !empty($data['invoice_number'])) {
+                abort_if(DB::table('supplier_invoices')->where('shop_id',$shop->id)->where('supplier_id',$data['supplier_id'])
+                    ->where('number_normalized',mb_strtoupper(trim($data['invoice_number'])))->where('status','confirmed')->exists(),409,'This supplier invoice already has a payable.');
             }
             $payable->fill([...$hashPayload, 'currency' => $shop->currency, 'price_decimals' => Money::precision($shop->currency), 'amount_minor' => $amount, 'version' => $id ? $payable->version : 1, 'creation_key' => $data['creation_key'] ?? $payable->creation_key, 'creation_hash' => $hash, 'created_by' => $payable->created_by ?? $actor]);
             $payable->save();
@@ -71,6 +93,7 @@ class FinancialAdministration
         return DB::transaction(function () use ($payable, $data, $actor) {
             $shop = ShopLock::acquire();
             $payable = Payable::lockForUpdate()->findOrFail($payable->id);
+            $this->rejectLinkedPayable($payable);
             abort_unless($payable->version === (int) $data['version'], 409, 'Payable changed. Refresh before recording a payment.');
             abort_if($payable->status === 'void', 409, 'A void payable cannot receive payments.');
             $amount = Money::parse($data['amount'], $shop->currency, 'amount');

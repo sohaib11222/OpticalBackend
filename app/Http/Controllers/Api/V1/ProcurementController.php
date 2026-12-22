@@ -171,7 +171,7 @@ class ProcurementController extends Controller
     {
         $this->permit('procurement.write');
         $this->permit('stock.write');
-        $d = $r->validate(['version' => 'required|integer|min:1', 'creation_key' => 'required|uuid', 'items' => 'required|array|min:1|max:100', 'items.*.id' => 'required|integer|min:1|distinct', 'items.*.quantity' => 'required|integer|min:1|max:1000000', 'items.*.lot_number' => 'nullable|string|max:100', 'items.*.expires_on' => 'nullable|date', 'source_document_id' => 'nullable|integer|min:1']);
+        $d = $r->validate(['version' => 'required|integer|min:1', 'creation_key' => 'required|uuid', 'items' => 'required|array|min:1|max:100', 'items.*.id' => 'required|integer|min:1|distinct', 'items.*.quantity' => 'required|integer|min:1|max:1000000', 'items.*.lot_number' => 'nullable|string|max:100', 'items.*.expires_on' => 'nullable|date', 'source_document_id' => 'nullable|integer|min:1', 'delivery_id' => 'nullable|integer|min:1', 'delivery_version' => 'required_with:delivery_id|integer|min:1', 'ddt' => 'nullable|array:number,document_date,received_on,notes', 'ddt.number' => 'required_with:ddt|string|max:100', 'ddt.document_date' => 'required_with:ddt|date_format:Y-m-d', 'ddt.received_on' => 'required_with:ddt|date_format:Y-m-d|after_or_equal:ddt.document_date|before_or_equal:today', 'ddt.notes' => 'nullable|string|max:4000']);
         if (! empty($d['source_document_id'])) {
             $this->permit('files.read');
             FinancialVisibility::require(FinancialVisibility::COST);
@@ -192,9 +192,9 @@ class ProcurementController extends Controller
     public function transfers(Request $r)
     {
         $this->permit('stock.read');
-        $d = $r->validate(['status' => 'nullable|in:draft,in_transit,received,cancelled', 'page' => 'nullable|integer|min:1']);
+        $d = $r->validate(['status' => 'nullable|in:draft,in_transit,received,cancelled', 'page' => 'nullable|integer|min:1', 'id' => 'nullable|integer|min:1']);
 
-        return StockTransfer::with(['fromLocation', 'toLocation'])->when($d['status'] ?? null, fn ($q, $v) => $q->where('status', $v))->orderByDesc('id')->paginate(30);
+        return StockTransfer::with(['fromLocation', 'toLocation'])->when($d['id'] ?? null, fn ($q, $v) => $q->whereKey($v))->when($d['status'] ?? null, fn ($q, $v) => $q->where('status', $v))->orderByDesc('id')->paginate(30);
     }
 
     public function transfer(int $id)

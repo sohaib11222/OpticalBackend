@@ -1,0 +1,113 @@
+<?php
+
+namespace App\Http\Controllers\Api\V1;
+
+use App\Http\Controllers\Controller;
+use App\Models\{Product,PurchaseOrder,StockLocation,Supplier,SupplierDelivery};
+use App\Services\{AccessCatalog,FinancialVisibility};
+use App\Services\Commerce\SupplierDeliveries;
+use App\Tenancy\TenantContext;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class SupplierDeliveryController extends Controller
+{
+    private function permitRead(): void
+    {
+        $m=app(TenantContext::class)->membership();
+        abort_unless($m->can('procurement.read') || ($m->can('accounting.read') && FinancialVisibility::can(FinancialVisibility::ACCOUNTING)),403);
+    }
+    private function permitWrite(string $action='receive'): void
+    {
+        $m=app(TenantContext::class)->membership();
+        $fine='procurement.'.$action;
+        $legacy=!str_starts_with($m->role->name??'','operator_') && !array_key_exists($fine,$m->permission_overrides??[]) && collect(AccessCatalog::ROUTE_LEGACY_FALLBACK[$fine]??[])->contains(fn($p)=>$m->can($p));
+        abort_unless($m->can('procurement.write') && $m->can('stock.write') && ($m->can($fine) || $legacy),403);
+    }
+    private function details(SupplierDelivery $delivery): SupplierDelivery
+    {
+        $delivery->load(['supplier','location','purchaseOrder','lines.product']);
+        $delivery->setAttribute('quantity_total',$delivery->lines->sum('quantity'));
+        $delivery->setAttribute('returned_quantity_total',$delivery->lines->sum('returned_quantity'));
+        $delivery->setAttribute('confirmed_operator_name',DB::table('audit_events')->where('shop_id',$delivery->shop_id)->where('subject_type','supplier_delivery')->where('subject_id',$delivery->id)->where('action','supplier_delivery.confirmed')->value('actor_name'));
+        $delivery->setAttribute('stock_movements',\App\Models\StockMovement::where('subject_type','supplier_delivery')->where('subject_id',$delivery->id)->orderBy('id')->get());
+        return $this->enrich($delivery);
+    }
+    private function enrich(SupplierDelivery $delivery): SupplierDelivery
+    {
+        if (FinancialVisibility::can(FinancialVisibility::ACCOUNTING) && app(TenantContext::class)->membership()->can('accounting.read')) {
+            $delivery->setAttribute('invoice_id',DB::table('supplier_invoice_deliveries')->where('shop_id',$delivery->shop_id)->where('delivery_id',$delivery->id)->value('invoice_id'));
+            $delivery->setAttribute('billing_status',$delivery->invoice_id ? 'billed' : (in_array($delivery->status,['confirmed','corrected']) ? 'to_invoice' : null));
+            $advances=DB::table('supplier_advances')->where('shop_id',$delivery->shop_id)->where('delivery_id',$delivery->id)->where('status','available');
+            $delivery->setAttribute('advance_total_minor',(int)(clone $advances)->sum('amount_minor'));
+            $delivery->setAttribute('advance_allocated_minor',(int)(clone $advances)->sum('allocated_minor'));
+            $delivery->setAttribute('advance_available_minor',$delivery->advance_total_minor-$delivery->advance_allocated_minor);
+        }
+        return $delivery;
+    }
+    public function index(Request $r)
+    {
+        $this->permitRead();
+        $d=$r->validate(['search'=>'nullable|string|max:100','supplier_id'=>'nullable|integer|min:1','status'=>'nullable|in:draft,confirmed,corrected,reversed','billing_status'=>'nullable|in:to_invoice,billed','date_from'=>'nullable|date_format:Y-m-d','date_to'=>'nullable|date_format:Y-m-d','page'=>'nullable|integer|min:1']);
+        if (isset($d['billing_status'])) {
+            FinancialVisibility::require(FinancialVisibility::ACCOUNTING);
+            abort_unless(app(TenantContext::class)->membership()->can('accounting.read'),403);
+        }
+        $q=SupplierDelivery::with(['supplier','location','purchaseOrder'])->withCount('lines')->withSum('lines as quantity_total','quantity')->withSum('lines as returned_quantity_total','returned_quantity')->when($d['search']??null,fn($q,$v)=>$q->where(fn($q)=>$q->where('number','like','%'.$v.'%')->orWhereHas('supplier',fn($q)=>$q->where('name','like','%'.$v.'%'))))->when($d['supplier_id']??null,fn($q,$v)=>$q->where('supplier_id',$v))->when($d['status']??null,fn($q,$v)=>$q->where('status',$v))->when($d['date_from']??null,fn($q,$v)=>$q->whereDate('document_date','>=',$v))->when($d['date_to']??null,fn($q,$v)=>$q->whereDate('document_date','<=',$v));
+        if (!empty($d['billing_status'])) {
+            $linked=DB::table('supplier_invoice_deliveries')->where('shop_id',app(TenantContext::class)->id())->select('delivery_id');
+            if ($d['billing_status']==='billed') $q->whereIn('id',$linked);
+            else $q->whereIn('status',['confirmed','corrected'])->whereNotIn('id',$linked);
+        }
+        $summaryQuery=(clone $q)->whereIn('status',['confirmed','corrected','reversed']);
+        $summaryIds=(clone $summaryQuery)->select('supplier_deliveries.id');
+        $summary = ['confirmed_quantity'=>(int)DB::table('supplier_delivery_lines')->where('shop_id',app(TenantContext::class)->id())->whereIn('delivery_id',$summaryIds)->sum(DB::raw('quantity-returned_quantity'))];
+        if(FinancialVisibility::can(FinancialVisibility::ACCOUNTING) && app(TenantContext::class)->membership()->can('accounting.read')) {
+            $linked=DB::table('supplier_invoice_deliveries')->where('shop_id',app(TenantContext::class)->id())->select('delivery_id');
+            $toInvoice=(clone $summaryQuery)->whereIn('status',['confirmed','corrected'])->whereNotIn('id',$linked);
+            $summary['to_invoice_count']=(clone $toInvoice)->count();
+            $summary['billed_count']=(clone $summaryQuery)->whereIn('id',$linked)->count();
+            if(FinancialVisibility::can(FinancialVisibility::COST)) $summary['estimated_to_invoice_minor']=(int)$toInvoice->sum('gross_minor');
+        }
+        $result=$q->orderByDesc('document_date')->orderByDesc('id')->paginate(30)->through(fn($delivery)=>$this->enrich($delivery))->toArray();
+        $result['summary']=$summary;
+        return $result;
+    }
+    public function options(Request $r)
+    {
+        $this->permitRead();
+        $d=$r->validate(['search'=>'nullable|string|max:100','supplier_id'=>'nullable|integer|min:1']);
+        $products=Product::where('status','!=','archived');
+        if ($term=trim($d['search']??'')) {
+            $exact=(clone $products)->where(fn($q)=>$q->where('barcode',$term)->orWhere('internal_barcode',$term)->orWhereRaw('LOWER(sku) = ?',[mb_strtolower($term)])->orWhereRaw('LOWER(internal_code) = ?',[mb_strtolower($term)]));
+            $products=$exact->exists()?$exact:$products->where(fn($q)=>$q->where('name','like','%'.$term.'%')->orWhere('sku','like','%'.$term.'%'));
+        }
+        $products=$products->orderBy('name')->limit(50)->get(['id','name','sku','barcode','internal_code','internal_barcode','brand','cost_minor','vat_rate','price_decimals','currency','price_minor','average_cost_minor','warehouse_category']);
+        return ['data'=>['suppliers'=>Supplier::where('kind','supplier')->where('active',true)->orderBy('name')->get(),'locations'=>StockLocation::where('active',true)->orderByDesc('is_default')->orderBy('name')->get(),'products'=>$products,'purchase_orders'=>PurchaseOrder::with('items.product')->whereIn('status',['ordered','partially_received'])->when($d['supplier_id']??null,fn($q,$v)=>$q->where('supplier_id',$v))->orderByDesc('id')->limit(100)->get()]];
+    }
+    public function show(int $id)
+    {
+        $this->permitRead();
+        return ['data'=>$this->details(SupplierDelivery::findOrFail($id))];
+    }
+    public function save(Request $r,SupplierDeliveries $service,?int $id=null)
+    {
+        $this->permitWrite();
+        $posted=$id && SupplierDelivery::findOrFail($id)->status!=='draft';
+        $required=$posted?'prohibited':'required';
+        $d=$r->validate(['supplier_id'=>$required.'|integer|min:1','number'=>$required.'|string|max:100','document_date'=>$required.'|date_format:Y-m-d','received_on'=>$required.'|date_format:Y-m-d|after_or_equal:document_date|before_or_equal:today','location_id'=>$required.'|integer|min:1','purchase_order_id'=>($posted?'prohibited':'nullable').'|integer|min:1','notes'=>'nullable|string|max:4000','source_document_id'=>'nullable|integer|min:1','creation_key'=>$id?'prohibited':'required|uuid','version'=>$id?'required|integer|min:1':'prohibited','lines'=>$required.'|array|min:1|max:100','lines.*'=>'array:id,product_id,purchase_order_item_id,quantity,lot_number,expires_on,unit_cost,vat_basis_points,description','lines.*.id'=>'nullable|integer|min:1|distinct','lines.*.product_id'=>'required|integer|min:1','lines.*.purchase_order_item_id'=>'nullable|integer|min:1','lines.*.quantity'=>'required|integer|min:1|max:1000000','lines.*.lot_number'=>'nullable|string|max:100','lines.*.expires_on'=>'nullable|date_format:Y-m-d','lines.*.unit_cost'=>'nullable|string|max:24','lines.*.vat_basis_points'=>'nullable|integer|min:0|max:10000','lines.*.description'=>'nullable|string|max:500']);
+        return response()->json(['data'=>$this->details($service->save($d,$r->user()->id,$id))],$id?200:201);
+    }
+    public function confirm(Request $r,SupplierDeliveries $service,int $id)
+    {
+        $this->permitWrite();
+        $d=$r->validate(['version'=>'required|integer|min:1','creation_key'=>'required|uuid']);
+        return ['data'=>$this->details($service->confirm($id,$d,$r->user()->id))];
+    }
+    public function correct(Request $r,SupplierDeliveries $service,int $id)
+    {
+        $this->permitWrite('return');
+        $d=$r->validate(['version'=>'required|integer|min:1','creation_key'=>'required|uuid','reason'=>'required|string|min:3|max:2000','items'=>'required|array|min:1|max:100','items.*.id'=>'required|integer|min:1|distinct','items.*.quantity'=>'required|integer|min:1|max:1000000']);
+        return ['data'=>$this->details($service->correct($id,$d,$r->user()->id))];
+    }
+}

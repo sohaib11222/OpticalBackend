@@ -21,12 +21,12 @@ class FinancialAdministrationController extends Controller
         return ['supplier_id' => 'nullable|integer|min:1', 'purchase_order_id' => 'nullable|integer|min:1', 'reference' => 'required|string|max:120', 'invoice_number' => 'nullable|string|max:100', 'amount' => 'required|string|max:24', 'due_on' => 'required|date_format:Y-m-d', 'notes' => 'nullable|string|max:4000', 'creation_key' => $updating ? 'prohibited' : 'required|uuid', 'version' => $updating ? 'required|integer|min:1' : 'prohibited'];
     }
 
-    public function payables(Request $request)
+    public function payables(Request $request, FinancialAdministration $finance)
     {
         FinancialVisibility::require(FinancialVisibility::ACCOUNTING);
         Access::require('accounting.read');
         $data = $request->validate(['status' => 'nullable|in:open,void', 'supplier_id' => 'nullable|integer|min:1', 'page' => 'nullable|integer|min:1']);
-        return Payable::with('supplier:id,code,name')->when($data['status'] ?? null, fn ($q, $v) => $q->where('status', $v))->when($data['supplier_id'] ?? null, fn ($q, $v) => $q->where('supplier_id', $v))->orderBy('due_on')->orderByDesc('id')->paginate(30);
+        return Payable::with('supplier:id,code,name')->when($data['status'] ?? null, fn ($q, $v) => $q->where('status', $v))->when($data['supplier_id'] ?? null, fn ($q, $v) => $q->where('supplier_id', $v))->orderBy('due_on')->orderByDesc('id')->paginate(30)->through(fn ($payable) => $finance->payableProjection($payable));
     }
 
     public function savePayable(Request $request, FinancialAdministration $finance, ?int $id = null)
@@ -73,8 +73,8 @@ class FinancialAdministrationController extends Controller
     {
         FinancialVisibility::require(FinancialVisibility::ACCOUNTING);
         Access::require('fiscal.read');
-        $data = $request->validate(['status' => 'nullable|in:draft,ready,submitted,accepted,rejected,void', 'page' => 'nullable|integer|min:1']);
-        return FiscalDocument::with(['customer:id,first_name,last_name', 'order:id,number'])->when($data['status'] ?? null, fn ($q, $v) => $q->where('status', $v))->orderByDesc('id')->paginate(30);
+        $data = $request->validate(['status' => 'nullable|in:draft,ready,submitted,accepted,rejected,void', 'page' => 'nullable|integer|min:1', 'id' => 'nullable|integer|min:1']);
+        return FiscalDocument::with(['customer:id,first_name,last_name', 'order:id,number'])->when($data['id'] ?? null, fn ($q, $v) => $q->whereKey($v))->when($data['status'] ?? null, fn ($q, $v) => $q->where('status', $v))->orderByDesc('id')->paginate(30);
     }
 
     public function saveFiscal(Request $request, FinancialAdministration $finance, ?int $id = null)

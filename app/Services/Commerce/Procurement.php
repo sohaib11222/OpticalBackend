@@ -13,6 +13,8 @@ use App\Models\StockMovement;
 use App\Models\StockTransfer;
 use App\Models\StockTransferItem;
 use App\Models\Supplier;
+use App\Models\SupplierDelivery;
+use App\Models\SupplierDeliveryLine;
 use App\Services\Audit;
 use Illuminate\Support\Facades\DB;
 
@@ -86,6 +88,45 @@ class Procurement
             ShopLock::acquire();
             $order = PurchaseOrder::with('items.product')->lockForUpdate()->findOrFail($id);
             $keyPrefix = 'po:'.$order->id.':receipt:'.strtolower($d['creation_key']).':';
+            // A numbered DDT and the legacy receipt must never both post the same request.
+            $key = strtolower($d['creation_key']);
+            $canonical = SupplierDelivery::where('purchase_order_id', $order->id)->where('confirmation_key', $key)->first();
+            if (!empty($d['delivery_id']) || !empty($d['ddt']) || $canonical) {
+                abort_if(!empty($d['delivery_id']) && !empty($d['ddt']),422,'Choose an existing DDT or enter a new DDT, not both.');
+                abort_if(StockMovement::where('request_key','like',$keyPrefix.'%')->exists(),409,'This receipt was already posted without a DDT. Do not receive it again.');
+                if (!$canonical) abort_unless($order->version === (int)$d['version'],409,'Purchase order changed. Refresh before receiving goods.');
+                $service=app(SupplierDeliveries::class);
+                $delivery=$canonical;
+                if (!empty($d['delivery_id'])) {
+                    $selected=SupplierDelivery::where('purchase_order_id',$order->id)->findOrFail($d['delivery_id']);
+                    abort_if($canonical && $canonical->id !== $selected->id,409,'Receipt key already used for a different DDT.');
+                    $delivery=$selected;
+                } elseif (!empty($d['ddt'])) {
+                    $lines=[];
+                    foreach ($d['items'] as $item) {
+                        $poLine=$order->items->firstWhere('id',$item['id']);
+                        abort_unless($poLine,422,'Receipt line is not part of this purchase order.');
+                        $lines[]=['product_id'=>$poLine->product_id,'purchase_order_item_id'=>$poLine->id,'quantity'=>$item['quantity'],'lot_number'=>$item['lot_number']??null,'expires_on'=>$item['expires_on']??null];
+                    }
+                    $delivery=$service->save(array_merge($d['ddt'],['supplier_id'=>$order->supplier_id,'location_id'=>$order->location_id,'purchase_order_id'=>$order->id,'source_document_id'=>$d['source_document_id']??null,'creation_key'=>$key,'lines'=>$lines]),$actor);
+                    abort_if($canonical && $canonical->id !== $delivery->id,409,'Receipt key already used for another DDT.');
+                }
+                abort_unless($delivery && $delivery->purchase_order_id === $order->id,422,'Choose a DDT from this purchase order.');
+                if (isset($d['source_document_id'])) abort_unless((int)$delivery->source_document_id === (int)$d['source_document_id'],409,'Source document differs from the selected DDT.');
+                // Legacy receipt payload has one entry per PO item. If a DDT has
+                // multiple lots for one item, use its dedicated confirmation screen.
+                $actual=$delivery->lines()->get();
+                abort_unless($actual->count() === count($d['items']),409,'Receipt lines differ from the selected DDT.');
+                foreach ($d['items'] as $item) {
+                    $line=$actual->firstWhere('purchase_order_item_id',(int)$item['id']);
+                    $expectedLot=trim($item['lot_number']??'') ?: null;
+                    $actualLot=$line?->lot_number;
+                    if ($line && $actualLot==='DDT-'.$delivery->id.'-'.$line->id) $actualLot=null;
+                    abort_unless($line && $line->quantity===(int)$item['quantity'] && $actualLot===$expectedLot && $line->expires_on?->format('Y-m-d')=== (empty($item['expires_on'])?null:substr($item['expires_on'],0,10)),409,'Receipt lines differ from the selected DDT.');
+                }
+                $service->confirm($delivery->id,['version'=>$d['delivery_version']??$delivery->version,'creation_key'=>$key],$actor);
+                return $order->fresh()->load(['supplier','location','items.product']);
+            }
             $reason = 'Purchase order '.$order->number;
             if (! empty($d['source_document_id'])) {
                 $reason .= ' · Supplier document #'.(int) $d['source_document_id'];
@@ -119,6 +160,7 @@ class Procurement
                 $inventory->moveAt($product, $order->location_id, 'purchase_receipt', $receipt['quantity'], 0, $keyPrefix.$line->id, $this->receiptReason($order, $receipt, $reason), $actor, 'purchase_order', $order->id);
                 $lot = trim($receipt['lot_number'] ?? '') ?: $order->number.'-'.$line->id;
                 $batch = InventoryBatch::firstOrNew(['product_id' => $product->id, 'location_id' => $order->location_id, 'lot_number' => $lot]);
+                abort_if($batch->exists && SupplierDeliveryLine::where('batch_id', $batch->id)->exists(), 409, 'Use a numbered supplier DDT for this traceable batch.');
                 $batch->fill(['supplier_id' => $order->supplier_id, 'purchase_order_item_id' => $line->id, 'expires_on' => $receipt['expires_on'] ?? null, 'status' => 'available']);
                 $batch->received_quantity += $receipt['quantity'];
                 $batch->quantity_on_hand += $receipt['quantity'];
@@ -163,6 +205,7 @@ class Procurement
                 $line = $order->items->firstWhere('id', $return['id']);
                 abort_unless($line, 422, 'A return line is not part of this purchase order.');
                 $batch = InventoryBatch::where('purchase_order_item_id', $line->id)->where('location_id', $order->location_id)->findOrFail($return['batch_id']);
+                abort_if(SupplierDeliveryLine::where('batch_id', $batch->id)->exists(), 409, 'Return this numbered delivery through its supplier DDT correction workflow.');
                 abort_unless($return['quantity'] <= $line->received_quantity - $line->returned_quantity && $return['quantity'] <= $batch->quantity_on_hand, 422, 'Return quantity exceeds available received stock.');
                 $inventory->moveAt($line->product, $order->location_id, 'purchase_return', -$return['quantity'], 0, 'po:'.$order->id.':return:'.$d['creation_key'].':'.$line->id, $d['reason'], $actor, 'purchase_order', $order->id);
                 $batch->quantity_on_hand -= $return['quantity'];

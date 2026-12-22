@@ -1,0 +1,29 @@
+<?php
+use App\Http\Controllers\Api\V1\SupplierInvoiceController as C;
+use Illuminate\Support\Facades\Route;
+Route::prefix('administration')->group(function(){
+    Route::get('supplier-invoice-options',[C::class,'options']);
+    Route::get('supplier-invoices',[C::class,'invoices']);
+    Route::post('supplier-invoices',[C::class,'createInvoice']);
+    Route::get('supplier-invoices/{id}',[C::class,'invoice'])->whereNumber('id');
+    Route::put('supplier-invoices/{id}',[C::class,'updateInvoice'])->whereNumber('id');
+    Route::post('supplier-invoices/{id}/confirm',[C::class,'confirm'])->whereNumber('id');
+    Route::post('supplier-invoices/{id}/settle',[C::class,'settle'])->whereNumber('id');
+    Route::post('supplier-invoices/{id}/settle/reverse',[C::class,'reverseQuick'])->whereNumber('id');
+    Route::get('supplier-schedule',[C::class,'schedule']);
+    Route::get('supplier-schedule/{id}',[C::class,'installment'])->whereNumber('id');
+    Route::post('supplier-schedule/{id}/payments',[C::class,'payment'])->whereNumber('id');
+    Route::post('supplier-schedule/{id}/payments/{entry}/reverse',[C::class,'reversePayment'])->whereNumber(['id','entry']);
+    Route::get('supplier-payment-defaults/{supplier}',[C::class,'defaults'])->whereNumber('supplier');
+    Route::put('supplier-payment-defaults/{supplier}',[C::class,'saveDefaults'])->whereNumber('supplier');
+    Route::get('supplier-advances',[C::class,'advances']);
+    Route::post('supplier-advances',[C::class,'createAdvance']);
+    Route::get('supplier-advances/{id}',[C::class,'advance'])->whereNumber('id');
+    Route::post('supplier-advances/{id}/allocate',[C::class,'applyAdvance'])->whereNumber('id');
+    Route::post('supplier-advances/{id}/reverse',[C::class,'reverseAdvance'])->whereNumber('id');
+    Route::get('purchase-credit-notes',[C::class,'credits']);
+    Route::post('purchase-credit-notes',[C::class,'createCredit']);
+    Route::get('purchase-credit-notes/{id}',[C::class,'credit'])->whereNumber('id');
+    Route::post('purchase-credit-notes/{id}/apply',[C::class,'applyCredit'])->whereNumber('id');
+    Route::post('purchase-credit-notes/{id}/reverse',[C::class,'reverseCredit'])->whereNumber('id');
+});

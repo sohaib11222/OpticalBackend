@@ -74,6 +74,7 @@ class ProcurementWorkflowTest extends TestCase
         $transfer = $this->postJson('/api/v1/stock-transfers', ['from_location_id' => $receiving['id'], 'to_location_id' => $default['id'], 'creation_key' => (string) Str::uuid(), 'items' => [['product_id' => $product['id'], 'quantity' => 3]]])->assertCreated()->json('data');
         $transfer = $this->postJson('/api/v1/stock-transfers/'.$transfer['id'].'/transition', ['action' => 'dispatch', 'version' => $transfer['version']])->assertOk()->assertJsonPath('data.status', 'in_transit')->json('data');
         $this->postJson('/api/v1/stock-transfers/'.$transfer['id'].'/transition', ['action' => 'receive', 'version' => $transfer['version']])->assertOk()->assertJsonPath('data.status', 'received');
+        $this->getJson('/api/v1/stock-transfers?id='.$transfer['id'])->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id',$transfer['id']);
         $balances = $this->getJson('/api/v1/inventory?product_id='.$product['id'])->assertOk()->json('data');
         $this->assertSame(2, collect($balances)->where('location_id', $receiving['id'])->value('on_hand'));
         $this->assertSame(3, collect($balances)->where('location_id', $default['id'])->value('on_hand'));
