@@ -47,29 +47,68 @@ class SupplierDeliveries
             $delivery->save();
             $previous = $delivery->lines()->get()->keyBy('id');
             $delivery->lines()->delete();
-            $net=0; $vat=0; $quantities=[];
+            $net=0; $vat=0; $quantities=[]; $retailByCatalogue=[];
+            $catalogue=app(SupplierCatalogueReceiving::class);
             foreach ($d['lines'] as $line) {
-                $product=Product::where('status','!=','archived')->findOrFail($line['product_id']);
-                abort_unless($product->currency === $shop->currency,422,'Product currency must match the shop currency.');
-                $poLine=$order?->items->firstWhere('product_id',$product->id);
+                $item=null; $product=null;
+                if (isset($line['catalogue_item_id'])) {
+                    abort_unless(isset($line['catalogue_version']),422,'Scan the supplier catalogue item before adding it.');
+                    $item=$catalogue->selected((int)$line['catalogue_item_id'],(int)$line['catalogue_version'],$supplier->id);
+                    [$product,$resolution,$reason]=$catalogue->resolve($item);
+                    abort_if($resolution==='conflict',422,$reason??'Resolve this supplier catalogue item first.');
+                    abort_if(isset($line['product_id']) && $product?->id !== (int)$line['product_id'],422,'The product does not match the supplier catalogue item.');
+                } else {
+                    abort_if(isset($line['catalogue_version']),422,'Catalogue version requires a catalogue item.');
+                    $product=Product::where('status','!=','archived')->findOrFail($line['product_id']);
+                }
+                if ($product) abort_unless($product->currency === $shop->currency,422,'Product currency must match the shop currency.');
+                $poLine=$product ? $order?->items->firstWhere('product_id',$product->id) : null;
                 abort_if(($order && !$poLine) || (!empty($line['purchase_order_item_id']) && $poLine?->id !== (int) $line['purchase_order_item_id']),422,'Product does not match the selected purchase order line.');
                 $q=(int)$line['quantity'];
-                $quantities[$product->id]=($quantities[$product->id]??0)+$q;
-                if ($poLine) abort_unless($quantities[$product->id] <= $poLine->ordered_quantity-$poLine->received_quantity,422,'Received quantity exceeds outstanding purchase order stock.');
+                $identity=$product ? 'product:'.$product->id : 'catalogue:'.$item->id;
+                $quantities[$identity]=($quantities[$identity]??0)+$q;
+                if ($poLine) abort_unless($quantities[$identity] <= $poLine->ordered_quantity-$poLine->received_quantity,422,'Received quantity exceeds outstanding purchase order stock.');
                 $oldLine=$previous->get($line['id']??0);
-                if ($oldLine && $oldLine->product_id !== $product->id) $oldLine=null;
-                $cost=$oldLine?->unit_cost_minor ?? $poLine?->unit_cost_minor ?? $product->cost_minor;
-                $rate=$oldLine?->vat_basis_points ?? (int) round((float)$product->vat_rate * 100);
+                if ($oldLine && ($oldLine->product_id !== $product?->id || $oldLine->catalogue_item_id !== $item?->id || $oldLine->catalogue_version !== $item?->version)) $oldLine=null;
+                if ($item) {
+                    // No inferred historical product cost, unknown zero, or unclassified
+                    // price column may become an actual purchase price on a delivery.
+                    $cost=$oldLine?->unit_cost_minor ?? $poLine?->unit_cost_minor ?? ($catalogue->compatibleMoney($item,$shop) ? $item->cost_minor : null);
+                    $rate=$oldLine?->vat_basis_points ?? $poLine?->vat_basis_points ?? $item->vat_basis_points;
+                } else {
+                    $cost=$oldLine?->unit_cost_minor ?? $poLine?->unit_cost_minor ?? $product->cost_minor;
+                    $rate=$oldLine?->vat_basis_points ?? (int) round((float)$product->vat_rate * 100);
+                }
                 if (isset($line['unit_cost']) || isset($line['vat_basis_points'])) {
                     FinancialVisibility::require(FinancialVisibility::COST);
                     if (isset($line['unit_cost'])) $cost=Money::parse($line['unit_cost'],$shop->currency,'unit_cost');
                     if (isset($line['vat_basis_points'])) $rate=(int)$line['vat_basis_points'];
                 }
-                abort_if($cost > intdiv(Money::MAX_AMOUNT,$q),422,'Delivery amount exceeds supported limit.');
+                // Only when no mapped retail exists may an authorized operator
+                // record a positive verified local selling price for a NEW product.
+                // Keep it on the draft receipt; never change a supplier profile or
+                // an already existing product's local selling price.
+                $mappedRetail=$item?$catalogue->mappedRetail($item,$shop):null;
+                $verifiedRetail=$item && !$product && $mappedRetail===null ? $oldLine?->verified_retail_price_minor : null;
+                if (isset($line['retail_price'])) {
+                    FinancialVisibility::require(FinancialVisibility::COST);
+                    abort_unless($item && !$product && $mappedRetail===null,422,'Retail price verification applies only to new catalogue products without a mapped selling price.');
+                    $verifiedRetail=Money::parse($line['retail_price'],$shop->currency,'retail_price');
+                    abort_if($verifiedRetail<=0,422,'Enter a verified positive retail selling price.');
+                }
+                if ($item && !$product) {
+                    $selectedRetail=$mappedRetail??$verifiedRetail;
+                    abort_if(array_key_exists($item->id,$retailByCatalogue) && $retailByCatalogue[$item->id]!==$selectedRetail,422,'Use the same verified selling price for all lots of this new product.');
+                    $retailByCatalogue[$item->id]=$selectedRetail;
+                }
+                $snapshot=$item?array_merge($catalogue->snapshot($item),['requires_retail'=>!$product && $mappedRetail===null && $verifiedRetail===null]):null;
+                abort_if($cost===null || $rate===null,422,'Verify the actual purchase cost and VAT on this supplier delivery before saving.');
+                abort_if($cost < 0 || $cost > intdiv(Money::MAX_AMOUNT,$q) || $rate < 0 || $rate > 10000,422,'Delivery amount exceeds supported limit.');
                 $lineNet=$cost*$q;
                 $net+=$lineNet; $vat+=intdiv($lineNet*$rate+5000,10000);
                 abort_if($net+$vat > Money::MAX_AMOUNT,422,'Delivery amount exceeds supported limit.');
-                $delivery->lines()->create(['product_id'=>$product->id,'purchase_order_item_id'=>$poLine?->id,'product_name'=>$product->name,'product_sku'=>$product->sku,'description'=>$line['description']??null,'quantity'=>$q,'lot_number'=>trim($line['lot_number']??'')?:null,'expires_on'=>$line['expires_on']??null,'unit_cost_minor'=>$cost,'vat_basis_points'=>$rate,'currency'=>$shop->currency,'price_decimals'=>$product->price_decimals]);
+                $delivery->lines()->create(['product_id'=>$product?->id,'catalogue_item_id'=>$item?->id,'catalogue_version'=>$item?->version,'catalogue_snapshot'=>$snapshot,'verified_retail_price_minor'=>$verifiedRetail,
+                    'purchase_order_item_id'=>$poLine?->id,'product_name'=>$product?->name??$item->name,'product_sku'=>$product?->sku??$item->source_key,'description'=>$line['description']??null,'quantity'=>$q,'lot_number'=>trim($line['lot_number']??'')?:null,'expires_on'=>$line['expires_on']??null,'unit_cost_minor'=>$cost,'vat_basis_points'=>$rate,'currency'=>$shop->currency,'price_decimals'=>Money::precision($shop->currency)]);
             }
             $delivery->fill(['net_minor'=>$net,'vat_minor'=>$vat,'gross_minor'=>$net+$vat])->save();
             Audit::record($id?'supplier_delivery.updated':'supplier_delivery.created',$shop->id,$actor,'supplier_delivery',$delivery->id);
@@ -105,8 +144,21 @@ class SupplierDeliveries
             if ($order) abort_unless(in_array($order->status,['ordered','partially_received']),422,'Only a receivable purchase order can receive stock.');
             if ($delivery->source_document_id) $this->checkFile($delivery->source_document_id, false);
             $inventory=app(Inventory::class);
+            $catalogue=app(SupplierCatalogueReceiving::class);
             foreach ($delivery->lines as $line) {
-                $product=Product::where('status','!=','archived')->findOrFail($line->product_id);
+                $item=null; $created=false;
+                if ($line->catalogue_item_id) {
+                    $item=$catalogue->selected($line->catalogue_item_id,$line->catalogue_version,$delivery->supplier_id);
+                    [$matched,$resolution,$reason]=$catalogue->resolve($item);
+                    abort_if($resolution==='conflict',422,$reason??'Resolve this supplier catalogue item first.');
+                    abort_if($line->product_id && $matched?->id!==$line->product_id,409,'The supplier catalogue product changed. Review the delivery before confirming.');
+                    // An unlinked catalogue line is never allowed on a purchase order.
+                    abort_if($order && (!$line->product_id || !$order->items->firstWhere('product_id',$line->product_id)),422,'Product does not match the selected purchase order line.');
+                    [$product,$created]=$catalogue->materialize($item,$shop,$line->unit_cost_minor,$line->vat_basis_points,$actor,$line->verified_retail_price_minor);
+                    $line->fill(['product_id'=>$product->id,'product_name'=>$product->name,'product_sku'=>$product->sku])->save();
+                } else {
+                    $product=Product::where('status','!=','archived')->findOrFail($line->product_id);
+                }
                 $poLine=$order?->items->firstWhere('id',$line->purchase_order_item_id);
                 if ($order) abort_unless($poLine && $line->quantity <= $poLine->ordered_quantity-$poLine->received_quantity,422,'Delivery exceeds outstanding purchase order stock.');
                 $before=(int)StockBalance::where('product_id',$product->id)->sum('on_hand');

@@ -85,7 +85,7 @@ class ProcurementController extends Controller
             if (! $id && SupplierPriceListItem::where('supplier_id', $supplier)->where('product_id', $product->id)->exists()) {
                 throw ValidationException::withMessages(['product_id' => 'This product already has a price-list entry for the supplier.']);
             }
-            $item->fill(['supplier_id' => $supplier, 'product_id' => $product->id, 'supplier_sku' => $d['supplier_sku'] ?? null, 'cost_minor' => Money::parse($d['cost'], $shop->currency), 'currency' => $shop->currency, 'price_decimals' => Money::precision($shop->currency), 'valid_from' => $d['valid_from'] ?? null, 'valid_until' => $d['valid_until'] ?? null, 'active' => $d['active']]);
+            $item->fill(['supplier_catalogue_item_id' => null, 'supplier_id' => $supplier, 'product_id' => $product->id, 'supplier_sku' => $d['supplier_sku'] ?? null, 'cost_minor' => Money::parse($d['cost'], $shop->currency), 'currency' => $shop->currency, 'price_decimals' => Money::precision($shop->currency), 'valid_from' => $d['valid_from'] ?? null, 'valid_until' => $d['valid_until'] ?? null, 'active' => $d['active']]);
             $item->save();
 
             return response()->json(['data' => $item->load('product:id,name,sku,brand')], $id ? 200 : 201);

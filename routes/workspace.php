@@ -240,3 +240,4 @@ require __DIR__.'/supplier_invoices.php';
 require __DIR__.'/business_documents.php';
 require __DIR__.'/stock_entries.php';
 Route::get('administration/fiscal-document-options', [FinancialAdministrationController::class, 'fiscalOptions']);
+require __DIR__.'/supplier_catalogue.php';
