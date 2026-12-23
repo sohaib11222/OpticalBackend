@@ -82,6 +82,7 @@ class WorkspaceAccess
                 'saveSupplier', 'savePriceList' => [$id ? 'suppliers.edit' : 'suppliers.create'],
                 'saveLocation' => [$id ? 'stock.location_edit' : 'stock.location_create'],
                 'createPurchaseOrder' => ['procurement.create'],
+                'updatePurchaseOrder' => ['procurement.edit'],
                 'transitionPurchaseOrder' => match ($action) {
                     'order' => ['procurement.edit'],
                     'cancel' => ['procurement.archive'],

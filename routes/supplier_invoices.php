@@ -24,6 +24,7 @@ Route::prefix('administration')->group(function(){
     Route::get('purchase-credit-notes',[C::class,'credits']);
     Route::post('purchase-credit-notes',[C::class,'createCredit']);
     Route::get('purchase-credit-notes/{id}',[C::class,'credit'])->whereNumber('id');
+    Route::put('purchase-credit-notes/{id}',[C::class,'updateCredit'])->whereNumber('id');
     Route::post('purchase-credit-notes/{id}/apply',[C::class,'applyCredit'])->whereNumber('id');
     Route::post('purchase-credit-notes/{id}/reverse',[C::class,'reverseCredit'])->whereNumber('id');
 });

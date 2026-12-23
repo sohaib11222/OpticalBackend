@@ -9,6 +9,7 @@ use App\Models\Supplier;
 use App\Services\Audit;
 use App\Services\Commerce\Money;
 use App\Services\Commerce\ShopLock;
+use App\Services\Commerce\SupplierDocumentIdentity;
 use App\Services\FinancialVisibility;
 use App\Tenancy\TenantContext;
 use Illuminate\Support\Facades\DB;
@@ -66,7 +67,7 @@ final class SupplierInvoiceWorkflow
     {
         $q=Supplier::query()->whereKey($id);
         if ($active) $q->where('active',true);
-        return $q->firstOrFail(['id','code','name'])->toArray();
+        return $q->firstOrFail(['id','code','name','address','vat_number','tax_code'])->toArray();
     }
     private function validateAttachment(?int $id): void
     {
@@ -95,6 +96,42 @@ final class SupplierInvoiceWorkflow
         }
         $gross=$this->amount($net+$vat);
         return ['vat_rows'=>json_encode($out,JSON_THROW_ON_ERROR),'net_minor'=>$net,'vat_minor'=>$vat,'gross_minor'=>$gross];
+    }
+    private function details(?array $lines,array $totals,array $deliveryIds=[],?int $supplierId=null):?array
+    {
+        if($lines===null)return null;
+        $actual=[];$expected=[];$out=[];$aggregate=0;
+        foreach(json_decode($totals['vat_rows'],true,512,JSON_THROW_ON_ERROR) as $v){
+            $rate=(int)$v['vat_basis_points'];
+            $expected[$rate]=[($expected[$rate][0]??0)+(int)$v['net_minor'],($expected[$rate][1]??0)+(int)$v['vat_minor']];
+        }
+        foreach($lines as $line){
+            $qty=(int)$line['quantity'];$unit=(int)$line['unit_net_minor'];$rate=(int)$line['vat_basis_points'];
+            abort_if($qty<1 || $unit<0 || $unit>intdiv(Money::MAX_AMOUNT,$qty) || $rate<0 || $rate>10000,422,'Invalid item line quantity, price or VAT.');
+            $desc=trim($line['description']);abort_if($desc==='',422,'Enter a description for every document line.');
+            $net=$qty*$unit;$tax=intdiv($net*$rate+5000,10000);$aggregate+=$net+$tax;
+            abort_if($aggregate>Money::MAX_AMOUNT,422,'Document line amounts exceed the supported limit.');
+            $entry=['description'=>$desc,'quantity'=>$qty,'unit_net_minor'=>$unit,'vat_basis_points'=>$rate,'net_minor'=>$net,'vat_minor'=>$tax,'gross_minor'=>$net+$tax];
+            $source=$line['source_delivery_line_id']??null;
+            if($source){
+                $l=$this->q('supplier_delivery_lines')->where('id',$source)->whereIn('delivery_id',$deliveryIds)->first();
+                abort_unless($l && $supplierId && $this->q('supplier_deliveries')->where('id',$l->delivery_id)->where('supplier_id',$supplierId)->exists(),422,'Item source must belong to a selected delivery from this supplier.');
+                $entry+=[
+                    'source_delivery_line_id'=>(int)$l->id,'source_delivery_id'=>(int)$l->delivery_id,'product_id'=>(int)$l->product_id,
+                    'product_name'=>$l->product_name,'product_sku'=>$l->product_sku,
+                    'received_quantity'=>(int)$l->quantity-(int)$l->returned_quantity,
+                ];
+            }
+            $actual[$rate]=[($actual[$rate][0]??0)+$net,($actual[$rate][1]??0)+$tax];$out[]=$entry;
+        }
+        ksort($expected);ksort($actual);
+        abort_unless($expected===$actual,422,'Document item lines must match the actual invoice VAT breakdown exactly, by rate and minor unit.');
+        return $out;
+    }
+    private function identity(Shop $shop,int $supplier,array $data,?object $old=null):array
+    {
+        $previous=$old && $old->document_identity?json_decode($old->document_identity,true,512,JSON_THROW_ON_ERROR):null;
+        return SupplierDocumentIdentity::capture($shop,Supplier::query()->findOrFail($supplier),$data['company_identity']??null,$previous);
     }
     private function terms(?array $terms): ?array
     {
@@ -129,7 +166,9 @@ final class SupplierInvoiceWorkflow
     private function invoiceFields(array $data,Shop $shop,?int $id): array
     {
         $supplier=(int)$data['supplier_id'];$this->supplier($supplier,true);
-        $this->validateAttachment($data['source_document_id']??null);
+        $old=$id?$this->find('supplier_invoices',$id):null;
+        $source=array_key_exists('source_document_id',$data)?$data['source_document_id']:($old?->source_document_id??null);
+        if(array_key_exists('source_document_id',$data) && ($id || $source)){Access::require('files.read');$this->validateAttachment($source?(int)$source:null);}
         $number=trim($data['number']);$norm=$this->normalized($number);$year=(int)substr($data['invoice_date'],0,4);
         abort_if($number==='',422,'Invoice number is required.');
         abort_if($this->q('supplier_invoices')->where('supplier_id',$supplier)->where('document_year',$year)->where('number_normalized',$norm)->when($id,fn($q)=>$q->where('id','!=',$id))->exists(),409,'Duplicate invoice number for this supplier and year.');
@@ -140,12 +179,15 @@ final class SupplierInvoiceWorkflow
             $d=$this->delivery($deliveryId,$supplier,$id);
             abort_unless($d->currency===$shop->currency,422,'Delivery currency differs from invoice currency.');
         }
-        $totals=$this->vat($data['vat_rows']);$plan=$this->plan($data['installments'],$totals['gross_minor']);
+        $totals=$this->vat($data['vat_rows']);
+        $lineInput=array_key_exists('document_lines',$data)?$data['document_lines']:($old && $old->document_lines?json_decode($old->document_lines,true,512,JSON_THROW_ON_ERROR):null);
+        $lines=$this->details($lineInput,$totals,$deliveryIds,$supplier);
+        $plan=$this->plan($data['installments'],$totals['gross_minor']);
         $terms=$this->terms($data['payment_terms']??null);
-        return ['supplier_id'=>$supplier,'number'=>$number,'number_normalized'=>$norm,'document_year'=>$year,
+        return ['document_identity'=>json_encode($this->identity($shop,$supplier,$data,$old),JSON_THROW_ON_ERROR),'document_lines'=>$lines===null?null:json_encode($lines,JSON_THROW_ON_ERROR),'supplier_id'=>$supplier,'number'=>$number,'number_normalized'=>$norm,'document_year'=>$year,
             'invoice_date'=>$data['invoice_date'],'received_on'=>$data['received_on']??null,'delivery_ids'=>json_encode($deliveryIds),
             ...$totals,'installment_plan'=>json_encode($plan),'payment_terms'=>$terms?json_encode($terms):null,'currency'=>$shop->currency,
-            'price_decimals'=>Money::precision($shop->currency),'notes'=>$data['notes']??null,'source_document_id'=>$data['source_document_id']??null];
+            'price_decimals'=>Money::precision($shop->currency),'notes'=>$data['notes']??null,'source_document_id'=>$source];
     }
     public function saveInvoice(array $data,int $actor,?int $id=null): int
     {
@@ -157,7 +199,7 @@ final class SupplierInvoiceWorkflow
             if($row->status==='confirmed'){
                 abort_if(array_diff(array_keys($data),['version','number','notes','source_document_id']),422,'Only invoice reference, notes and attachment may change after confirmation.');
                 $fields=array_intersect_key($data,array_flip(['number','notes','source_document_id']));
-                if(array_key_exists('source_document_id',$fields))$this->validateAttachment($fields['source_document_id']);
+                if(array_key_exists('source_document_id',$fields)){Access::require('files.read');$this->validateAttachment($fields['source_document_id']);}
                 if(array_key_exists('number',$fields)){
                     $fields['number']=trim($fields['number']);$norm=$this->normalized($fields['number']);
                     abort_if($norm==='',422,'Invoice number is required.');
@@ -182,7 +224,10 @@ final class SupplierInvoiceWorkflow
     private function publicDelivery(object $r): array
     {
         $out=array_intersect_key((array)$r,array_flip(['id','supplier_id','number','document_date','received_on','status','net_minor','vat_minor','gross_minor','currency','price_decimals']));
-        $out['vat_rows']=$this->q('supplier_delivery_lines')->where('delivery_id',$r->id)->get()->filter(fn($l)=>$l->quantity>$l->returned_quantity)->map(function($l){
+        $lines=$this->q('supplier_delivery_lines')->where('delivery_id',$r->id)->orderBy('id')->get();
+        $out['lines']=$lines->map(fn($l)=>['id'=>(int)$l->id,'product_id'=>(int)$l->product_id,'product_name'=>$l->product_name,'product_sku'=>$l->product_sku,'description'=>$l->description?:$l->product_name,'quantity'=>(int)$l->quantity,'returned_quantity'=>(int)$l->returned_quantity,'received_quantity'=>(int)$l->quantity-(int)$l->returned_quantity,'unit_net_minor'=>(int)$l->unit_cost_minor,'vat_basis_points'=>(int)$l->vat_basis_points])->values()->all();
+        $out['quantity']=array_sum(array_column($out['lines'],'received_quantity'));
+        $out['vat_rows']=$lines->filter(fn($l)=>$l->quantity>$l->returned_quantity)->map(function($l){
             $net=(int)$l->unit_cost_minor*((int)$l->quantity-(int)$l->returned_quantity);$vat=intdiv($net*(int)$l->vat_basis_points+5000,10000);
             return ['description'=>$l->description?:$l->product_name,'net_minor'=>$net,'vat_basis_points'=>(int)$l->vat_basis_points,'vat_minor'=>$vat,'gross_minor'=>$net+$vat];
         })->values()->all();
@@ -192,8 +237,8 @@ final class SupplierInvoiceWorkflow
     {
         $r=$this->find('supplier_invoices',$id);$data=(array)$r;
         unset($data['number_normalized'],$data['shop_id']);
-        foreach(['delivery_ids','vat_rows','installment_plan','payment_terms'] as $f)$data[$f]=$r->$f===null?null:json_decode($r->$f,true,512,JSON_THROW_ON_ERROR);
-        $data['supplier']=$this->supplier((int)$r->supplier_id);
+        foreach(['delivery_ids','vat_rows','installment_plan','payment_terms','document_identity','document_lines'] as $f)$data[$f]=$r->$f===null?null:json_decode($r->$f,true,512,JSON_THROW_ON_ERROR);
+        $data['supplier']=$this->supplier((int)$r->supplier_id);$data['company_current']=SupplierDocumentIdentity::company(app(TenantContext::class)->membership()->shop);
         $ids=$data['delivery_ids'];
         $data['deliveries']=$ids?$this->q('supplier_deliveries')->whereIn('id',$ids)->get()->map(fn($d)=>$this->publicDelivery($d))->all():[];
         $installments=$this->q('supplier_invoice_installments')->where('invoice_id',$id)->orderBy('installment_number')->get();
@@ -232,6 +277,11 @@ final class SupplierInvoiceWorkflow
             abort_if(Payable::query()->where('supplier_id',$r->supplier_id)->whereRaw('UPPER(TRIM(invoice_number)) = ?',[$r->number_normalized])->exists(),409,'This invoice already has a legacy payable.');
             $deliveryIds=json_decode($r->delivery_ids,true,512,JSON_THROW_ON_ERROR);
             foreach($deliveryIds as $deliveryId)$this->delivery((int)$deliveryId,(int)$r->supplier_id);
+            if($r->document_lines){
+                $saved=json_decode($r->document_lines,true,512,JSON_THROW_ON_ERROR);
+                $checked=$this->details($saved,['vat_rows'=>$r->vat_rows],$deliveryIds,(int)$r->supplier_id);
+                abort_unless($checked===$saved,409,'Linked delivery quantities changed. Review and save the invoice draft before confirming.');
+            }
             $plan=json_decode($r->installment_plan,true,512,JSON_THROW_ON_ERROR);
             $payable=Payable::create(['supplier_id'=>$r->supplier_id,'purchase_order_id'=>null,'reference'=>'Supplier invoice '.$r->number,
                 'invoice_number'=>null,'currency'=>$r->currency,'price_decimals'=>$r->price_decimals,'amount_minor'=>$r->gross_minor,
@@ -440,7 +490,7 @@ final class SupplierInvoiceWorkflow
     public function advance(int $id): array
     {
         $r=$this->find('supplier_advances',$id);$d=(array)$r;unset($d['shop_id']);
-        return [...$d,'available_minor'=>$r->status==='reversed'?0:(int)$r->amount_minor-(int)$r->allocated_minor,'supplier'=>$this->supplier((int)$r->supplier_id),
+        return [...$d,'company_current'=>SupplierDocumentIdentity::company(app(TenantContext::class)->membership()->shop),'available_minor'=>$r->status==='reversed'?0:(int)$r->amount_minor-(int)$r->allocated_minor,'supplier'=>$this->supplier((int)$r->supplier_id),
             'delivery'=>$this->publicDelivery($this->find('supplier_deliveries',(int)$r->delivery_id))];
     }
     public function advances(array $filters): array
@@ -489,7 +539,7 @@ final class SupplierInvoiceWorkflow
     public function credit(int $id): array
     {
         $r=$this->find('purchase_credit_notes',$id);$d=(array)$r;unset($d['shop_id'],$d['number_normalized']);
-        $d['vat_rows']=json_decode($r->vat_rows,true,512,JSON_THROW_ON_ERROR);
+        foreach(['vat_rows','document_identity','document_lines'] as $f)$d[$f]=$r->$f===null?null:json_decode($r->$f,true,512,JSON_THROW_ON_ERROR);
         if(!Access::can('files.read'))$d['source_document_id']=null;
         return [...$d,'available_minor'=>$r->status==='reversed'?0:(int)$r->gross_minor-(int)$r->allocated_minor,'supplier'=>$this->supplier((int)$r->supplier_id),'application_status'=>$r->status==='reversed'?'reversed':($r->allocated_minor===$r->gross_minor?'applied':($r->allocated_minor>0?'partial':'available'))];
     }
@@ -511,10 +561,26 @@ final class SupplierInvoiceWorkflow
             $number=trim($data['number']);$norm=$this->normalized($number);$year=(int)substr($data['credit_date'],0,4);
             abort_if($norm==='',422,'Credit note number is required.');
             abort_if($this->q('purchase_credit_notes')->where('supplier_id',$supplier)->where('document_year',$year)->where('number_normalized',$norm)->exists(),409,'Duplicate supplier credit note for this year.');
-            return $this->insert('purchase_credit_notes',['supplier_id'=>$supplier,'invoice_id'=>$invoiceId,'number'=>$number,'number_normalized'=>$norm,'document_year'=>$year,
-                'credit_date'=>$data['credit_date'],...$this->vat($data['vat_rows']),'currency'=>$shop->currency,'price_decimals'=>Money::precision($shop->currency),'allocated_minor'=>0,
+            $totals=$this->vat($data['vat_rows']);$lines=$this->details($data['document_lines']??null,$totals);
+            return $this->insert('purchase_credit_notes',['document_identity'=>json_encode($this->identity($shop,$supplier,$data),JSON_THROW_ON_ERROR),'document_lines'=>$lines===null?null:json_encode($lines,JSON_THROW_ON_ERROR),'supplier_id'=>$supplier,'invoice_id'=>$invoiceId,'number'=>$number,'number_normalized'=>$norm,'document_year'=>$year,
+                'credit_date'=>$data['credit_date'],...$totals,'currency'=>$shop->currency,'price_decimals'=>Money::precision($shop->currency),'allocated_minor'=>0,
                 'status'=>'available','notes'=>$data['notes']??null,'source_document_id'=>$data['source_document_id']??null,'version'=>1,'created_by'=>$actor,'created_at'=>now(),'updated_at'=>now()]);
         });
+    }
+    public function updateCredit(int $id,array $data,int $actor): int
+    {
+        return DB::transaction(function()use($id,$data,$actor){
+            $shop=ShopLock::acquire();$r=$this->find('purchase_credit_notes',$id,true);$this->version($r,(int)$data['version']);
+            abort_unless($r->status==='available',409,'Reversed credit notes are locked.');
+            $fields=array_intersect_key($data,array_flip(['notes','source_document_id']));
+            if(array_key_exists('source_document_id',$fields)){
+                Access::require('files.read');
+                $this->validateAttachment($fields['source_document_id']);
+            }
+            $this->update('purchase_credit_notes',$id,[...$fields,'version'=>$r->version+1,'updated_at'=>now()]);
+            Audit::record('supplier_credit.metadata_updated',$shop->id,$actor,'purchase_credit_note',$id);
+            return $id;
+        },3);
     }
     public function applyCredit(int $id,array $data,int $actor): int
     {
@@ -566,7 +632,7 @@ final class SupplierInvoiceWorkflow
             ->when($supplier,fn($q,$v)=>$q->where('supplier_id',$v))->orderByDesc('document_date')->limit(500)->get();
         $advanceRows=$this->q('supplier_advances')->where('status','available')->whereColumn('allocated_minor','<','amount_minor')
             ->when($supplier,fn($q,$v)=>$q->where('supplier_id',$v))->orderBy('paid_on')->limit(500)->get();
-        return ['suppliers'=>Supplier::query()->where('active',true)->orderBy('name')->get(['id','code','name']),
+        return ['company'=>SupplierDocumentIdentity::company($shop),'suppliers'=>Supplier::query()->where('active',true)->orderBy('name')->get(['id','code','name','address','vat_number','tax_code']),
             'deliveries'=>$deliveries->map(fn($r)=>$this->publicDelivery($r))->all(),'advances'=>$advanceRows->map(fn($r)=>$this->advance((int)$r->id))->all(),
             'currency'=>$shop->currency,'price_decimals'=>Money::precision($shop->currency),'defaults'=>$supplier?$this->defaults($supplier):null,
             'attachments'=>Access::can('files.read')?PrivateFile::query()->where('category',PrivateFile::SUPPLIER_RECEIPT)->where('scan_status','clean')->whereNull('archived_at')->whereNull('customer_id')->whereNull('optical_record_id')->whereIn('mime',['application/pdf','image/jpeg','image/png'])->orderByDesc('id')->limit(300)->get(['id','title','filename','mime']):[]];

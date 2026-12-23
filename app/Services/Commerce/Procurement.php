@@ -24,34 +24,110 @@ class Procurement
     public function createPurchaseOrder(array $d, int $actor): PurchaseOrder
     {
         return DB::transaction(function () use ($d, $actor) {
-            ShopLock::acquire();
+            $shop = ShopLock::acquire();
             $hash = hash('sha256', json_encode($d, JSON_THROW_ON_ERROR));
             if ($old = PurchaseOrder::where('creation_key', $d['creation_key'])->first()) {
                 abort_unless(hash_equals($old->creation_hash, $hash), 409, 'This purchase-order key was already used with different details.');
 
                 return $old->load(['supplier', 'location', 'items.product']);
             }
-            $supplier = Supplier::where('active', true)->findOrFail($d['supplier_id']);
-            $location = StockLocation::where('active', true)->findOrFail($d['location_id']);
-            $order = PurchaseOrder::create([
-                'supplier_id' => $supplier->id, 'location_id' => $location->id,
-                'number' => $this->nextNumber(), 'expected_on' => $d['expected_on'] ?? null,
-                'notes' => $d['notes'] ?? null, 'creation_key' => $d['creation_key'],
+            $order = new PurchaseOrder([
+                'number' => $this->nextNumber(), 'creation_key' => $d['creation_key'],
                 'creation_hash' => $hash, 'created_by' => $actor,
             ]);
-            foreach ($d['items'] as $line) {
-                $product = Product::findOrFail($line['product_id']);
-                PurchaseOrderItem::create([
-                    'purchase_order_id' => $order->id, 'product_id' => $product->id,
-                    'product_name' => $product->name, 'product_sku' => $product->sku,
-                    'ordered_quantity' => $line['quantity'], 'unit_cost_minor' => Money::parse($line['unit_cost'], $product->currency),
-                    'currency' => $product->currency, 'price_decimals' => $product->price_decimals,
-                ]);
-            }
+            $this->savePurchaseDraft($shop, $order, $d);
             Audit::record('purchase_order.created', $order->shop_id, $actor, 'purchase_order', $order->id);
 
             return $order->fresh()->load(['supplier', 'location', 'items.product']);
         }, 3);
+    }
+
+    public function updatePurchaseOrder(int $id, array $d, int $actor): PurchaseOrder
+    {
+        return DB::transaction(function () use ($id, $d, $actor) {
+            $shop = ShopLock::acquire();
+            $order = PurchaseOrder::lockForUpdate()->findOrFail($id);
+            abort_unless($order->version === (int) $d['version'], 409, 'Purchase order changed. Refresh before editing.');
+            abort_unless($order->status === 'draft', 409, 'Only an unposted purchase-order draft can be edited.');
+            abort_if($order->items()->where('received_quantity', '>', 0)->exists(), 409, 'Received stock cannot be edited.');
+            $order->version++;
+            $this->savePurchaseDraft($shop, $order, $d);
+            Audit::record('purchase_order.updated', $order->shop_id, $actor, 'purchase_order', $id);
+
+            return $order->fresh()->load(['supplier', 'location', 'items.product']);
+        }, 3);
+    }
+
+    private function savePurchaseDraft(\App\Models\Shop $shop, PurchaseOrder $order, array $d): void
+    {
+        $supplier = Supplier::where('active', true)->findOrFail($d['supplier_id']);
+        $location = StockLocation::where('active', true)->findOrFail($d['location_id']);
+        // Capture only the company identity fields that actually exist; legal IDs
+        // supplied for this document do not change the shop or supplier master.
+        $company = $order->company_snapshot ?? $shop->only(['name', 'phone', 'address_line1', 'address_line2', 'city', 'postal_code', 'country']);
+        if (array_key_exists('company_identity', $d)) {
+            foreach (['vat_number', 'tax_code'] as $field) {
+                $company[$field] = trim($d['company_identity'][$field] ?? '') ?: null;
+            }
+        }
+        $supplierSnapshot = $order->supplier_snapshot;
+        if (!$supplierSnapshot || $order->supplier_id !== $supplier->id) {
+            $supplierSnapshot = $supplier->only(['id', 'code', 'name', 'vat_number', 'tax_code', 'address', 'email', 'phone']);
+        }
+        $documentOn = $d['document_on'] ?? $order->document_on?->toDateString() ?? now($shop->timezone)->toDateString();
+        if (!empty($d['payment_due_on'])) {
+            abort_if($d['payment_due_on'] < $documentOn, 422, 'Planned payment due date must not precede the document date.');
+        }
+        $currency = $shop->currency;
+        $precision = Money::precision($currency);
+        $items = [];
+        $net = 0;
+        $vat = 0;
+        $knownVat = true;
+        foreach ($d['items'] as $line) {
+            $product = Product::findOrFail($line['product_id']);
+            abort_unless($product->currency === $currency && $product->price_decimals === $precision, 422, 'All purchase-order items must use the shop currency.');
+            $quantity = (int) $line['quantity'];
+            $cost = Money::parse($line['unit_cost'], $currency, 'unit_cost');
+            abort_if($cost > intdiv(Money::MAX_AMOUNT, $quantity), 422, 'Purchase-order line amount exceeds the supported limit.');
+            $lineNet = $quantity * $cost;
+            $rate = isset($line['vat_basis_points']) ? (int) $line['vat_basis_points'] : null;
+            $lineVat = $rate === null ? null : intdiv($lineNet * $rate + 5000, 10000);
+            $lineGross = $lineVat === null ? null : $lineNet + $lineVat;
+            $knownVat = $knownVat && $rate !== null;
+            $net += $lineNet;
+            $vat += $lineVat ?? 0;
+            abort_if($net + $vat > Money::MAX_AMOUNT, 422, 'Purchase-order amount exceeds the supported limit.');
+            $items[$product->id] = [
+                'product_id' => $product->id, 'product_name' => $product->name, 'product_sku' => $product->sku,
+                'description' => $line['description'] ?? $product->name,
+                'ordered_quantity' => $quantity, 'unit_cost_minor' => $cost, 'currency' => $currency,
+                'price_decimals' => $precision, 'vat_basis_points' => $rate, 'net_minor' => $lineNet,
+                'vat_minor' => $lineVat, 'gross_minor' => $lineGross,
+            ];
+        }
+        $order->fill([
+            'supplier_id' => $supplier->id, 'location_id' => $location->id,
+            'expected_on' => $d['expected_on'] ?? null, 'notes' => $d['notes'] ?? null,
+            'document_on' => $documentOn, 'company_snapshot' => $company, 'supplier_snapshot' => $supplierSnapshot,
+            'document_currency' => $currency, 'document_price_decimals' => $precision,
+            'net_minor' => $net, 'vat_minor' => $knownVat ? $vat : null, 'gross_minor' => $knownVat ? $net + $vat : null,
+        ]);
+        foreach (['payment_method','payment_terms','payment_due_on'] as $field) {
+            if (array_key_exists($field, $d)) $order->$field = $d[$field];
+        }
+        if ($order->payment_due_on && $order->payment_due_on->toDateString() < $documentOn) {
+            abort(422, 'Planned payment due date must not precede the document date.');
+        }
+        $order->save();
+        // A draft has no receiving movements or DDT references. Preserve the
+        // IDs of existing retained products, and never edit posted PO items.
+        $existing = $order->items()->get()->keyBy('product_id');
+        foreach ($items as $productId => $fields) {
+            if ($line = $existing->get($productId)) $line->fill($fields)->save();
+            else PurchaseOrderItem::create(['purchase_order_id' => $order->id, ...$fields]);
+        }
+        $order->items()->whereNotIn('product_id', array_keys($items))->delete();
     }
 
     public function transitionPurchaseOrder(int $id, array $d, int $actor): PurchaseOrder

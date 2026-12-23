@@ -148,4 +148,51 @@ class SupplierInvoiceWorkflowTest extends TestCase
         $this->getJson($this->base.'supplier-schedule/'.$s['id'])->assertNotFound();
         $this->getJson($this->base.'supplier-schedule')->assertOk()->assertJsonCount(0,'data');
     }
+
+    public function test_document_line_details_reconcile_and_preserve_delivery_and_party_snapshots():void
+    {
+        $ddt=$this->delivery();
+        $this->assertSame('Supplier finance test',$ddt['document_identity']['company']['name']);
+        $this->assertSame('Supplier',$ddt['document_identity']['supplier']['name']);
+        $source=$ddt['lines'][0]['id'];
+        DB::table('products')->where('id',$ddt['lines'][0]['product_id'])->update(['warehouse_category'=>'optical_frames']);
+        $this->getJson($this->base.'supplier-deliveries/options?warehouse_category=optical_frames&search=SUP-1')->assertOk()->assertJsonPath('data.products.0.id',$ddt['lines'][0]['product_id']);
+        $this->getJson($this->base.'supplier-deliveries/options?warehouse_category=sunglasses&search=SUP-1')->assertOk()->assertJsonCount(0,'data.products');
+        $stock=DB::table('stock_movements')->count();
+        $this->getJson($this->base.'supplier-invoice-options?supplier_id='.$this->supplier)
+            ->assertOk()->assertJsonPath('data.deliveries.0.lines.0.id',$source)->assertJsonPath('data.deliveries.0.quantity',1);
+        $p=$this->payload('DETAIL-01',[$ddt['id']]);
+        $p['company_identity']=['vat_number'=>'IT00123456789','tax_code'=>''];
+        $p['document_lines']=[['description'=>'Actual invoice frame','quantity'=>2,'unit_net_minor'=>5000,'vat_basis_points'=>2200,'source_delivery_line_id'=>$source]];
+        $bad=$p;$bad['creation_key']=$this->key();$bad['document_lines'][0]['unit_net_minor']=4999;
+        $this->postJson($this->base.'supplier-invoices',$bad)->assertUnprocessable();
+        $bad=$p;$bad['creation_key']=$this->key();$bad['delivery_ids']=[];
+        $this->postJson($this->base.'supplier-invoices',$bad)->assertUnprocessable();
+        $draft=$this->postJson($this->base.'supplier-invoices',$p)->assertCreated()
+            ->assertJsonPath('data.document_lines.0.received_quantity',1)
+            ->assertJsonPath('data.document_lines.0.quantity',2)
+            ->assertJsonPath('data.document_lines.0.gross_minor',12200)
+            ->assertJsonPath('data.document_identity.company.vat_number','IT00123456789')
+            ->assertJsonPath('data.document_identity.supplier.name','Supplier')->json('data');
+        $this->assertDatabaseCount('payables',0);
+        DB::table('suppliers')->where('id',$this->supplier)->update(['name'=>'Supplier renamed']);
+        $confirmed=$this->postJson($this->base.'supplier-invoices/'.$draft['id'].'/confirm',['version'=>$draft['version'],'creation_key'=>$this->key()])->assertOk()
+            ->assertJsonPath('data.document_identity.supplier.name','Supplier')->assertJsonPath('data.gross_minor',12200)->json('data');
+        $this->assertSame($stock,DB::table('stock_movements')->count());
+        $this->assertDatabaseCount('payables',1);
+        $this->putJson($this->base.'supplier-invoices/'.$draft['id'],['version'=>$confirmed['version'],'document_lines'=>$p['document_lines']])->assertUnprocessable();
+        $credit=['supplier_id'=>$this->supplier,'invoice_id'=>$confirmed['id'],'number'=>'C-DETAIL','credit_date'=>'2026-12-22','vat_rows'=>[['net_minor'=>1000,'vat_basis_points'=>2200]],'document_lines'=>[['description'=>'Credit for one item','quantity'=>1,'unit_net_minor'=>1000,'vat_basis_points'=>2200]],'creation_key'=>$this->key()];
+        $bad=$credit;$bad['creation_key']=$this->key();$bad['document_lines'][0]['quantity']=2;
+        $this->postJson($this->base.'purchase-credit-notes',$bad)->assertUnprocessable();
+        $c=$this->postJson($this->base.'purchase-credit-notes',$credit)->assertCreated()
+            ->assertJsonPath('data.document_lines.0.gross_minor',1220)->assertJsonPath('data.allocated_minor',0)
+            ->assertJsonPath('data.document_identity.supplier.name','Supplier renamed')->json('data');
+        $url=$this->base.'purchase-credit-notes/'.$c['id'];
+        $this->putJson($url,['version'=>$c['version'],'document_lines'=>[]])->assertUnprocessable();
+        $this->putJson($url,['version'=>$c['version'],'notes'=>'Actual reference'])->assertOk()->assertJsonPath('data.notes','Actual reference')->assertJsonPath('data.gross_minor',1220);
+        $this->putJson($url,['version'=>$c['version'],'notes'=>'Stale'])->assertConflict();
+        $this->assertSame($stock,DB::table('stock_movements')->count());
+        $this->assertDatabaseCount('cash_movements',0);
+        $this->assertDatabaseCount('payables',1);
+    }
 }

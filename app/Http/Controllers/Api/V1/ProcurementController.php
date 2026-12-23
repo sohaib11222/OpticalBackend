@@ -147,13 +147,42 @@ class ProcurementController extends Controller
         return ['data' => PurchaseOrder::with(['supplier', 'location', 'items.product', 'items.batches'])->findOrFail($id)];
     }
 
-    public function createPurchaseOrder(Request $r, Procurement $procurement)
+    private function purchaseOrderData(Request $r, bool $edit): array
     {
         $this->permit('procurement.write');
         FinancialVisibility::require(FinancialVisibility::COST);
-        $d = $r->validate(['supplier_id' => 'required|integer|min:1', 'location_id' => 'required|integer|min:1', 'expected_on' => 'nullable|date', 'notes' => 'nullable|string|max:4000', 'creation_key' => 'required|uuid', 'items' => 'required|array|min:1|max:100', 'items.*.product_id' => 'required|integer|min:1|distinct', 'items.*.quantity' => 'required|integer|min:1|max:1000000', 'items.*.unit_cost' => 'required|string|max:24']);
+        if ($r->exists('payment_method') || $r->exists('payment_terms') || $r->exists('payment_due_on')) {
+            FinancialVisibility::require(FinancialVisibility::ACCOUNTING);
+        }
+        return $r->validate([
+            'supplier_id' => 'required|integer|min:1', 'location_id' => 'required|integer|min:1',
+            'expected_on' => 'nullable|date', 'notes' => 'nullable|string|max:4000',
+            'document_on' => 'nullable|date_format:Y-m-d',
+            'company_identity' => 'nullable|array:vat_number,tax_code',
+            'company_identity.vat_number' => 'nullable|string|max:32',
+            'company_identity.tax_code' => 'nullable|string|max:32',
+            'payment_method' => 'nullable|in:bank_transfer,cash,card,cheque,direct_debit,rid_sdd,riba,cash_on_delivery,other',
+            'payment_terms' => 'nullable|string|max:120',
+            'payment_due_on' => 'nullable|date_format:Y-m-d',
+            'creation_key' => $edit ? 'prohibited' : 'required|uuid',
+            'version' => $edit ? 'required|integer|min:1' : 'prohibited',
+            'items' => 'required|array|min:1|max:100',
+            'items.*.product_id' => 'required|integer|min:1|distinct',
+            'items.*.quantity' => 'required|integer|min:1|max:1000000',
+            'items.*.unit_cost' => 'required|string|max:24',
+            'items.*.description' => 'nullable|string|max:1000',
+            'items.*.vat_basis_points' => 'nullable|integer|min:0|max:10000',
+        ]);
+    }
 
-        return response()->json(['data' => $procurement->createPurchaseOrder($d, $r->user()->id)], 201);
+    public function createPurchaseOrder(Request $r, Procurement $procurement)
+    {
+        return response()->json(['data' => $procurement->createPurchaseOrder($this->purchaseOrderData($r, false), $r->user()->id)], 201);
+    }
+
+    public function updatePurchaseOrder(Request $r, Procurement $procurement, int $id)
+    {
+        return ['data' => $procurement->updatePurchaseOrder($id, $this->purchaseOrderData($r, true), $r->user()->id)];
     }
 
     public function transitionPurchaseOrder(Request $r, Procurement $procurement, int $id)
@@ -171,7 +200,7 @@ class ProcurementController extends Controller
     {
         $this->permit('procurement.write');
         $this->permit('stock.write');
-        $d = $r->validate(['version' => 'required|integer|min:1', 'creation_key' => 'required|uuid', 'items' => 'required|array|min:1|max:100', 'items.*.id' => 'required|integer|min:1|distinct', 'items.*.quantity' => 'required|integer|min:1|max:1000000', 'items.*.lot_number' => 'nullable|string|max:100', 'items.*.expires_on' => 'nullable|date', 'source_document_id' => 'nullable|integer|min:1', 'delivery_id' => 'nullable|integer|min:1', 'delivery_version' => 'required_with:delivery_id|integer|min:1', 'ddt' => 'nullable|array:number,document_date,received_on,notes', 'ddt.number' => 'required_with:ddt|string|max:100', 'ddt.document_date' => 'required_with:ddt|date_format:Y-m-d', 'ddt.received_on' => 'required_with:ddt|date_format:Y-m-d|after_or_equal:ddt.document_date|before_or_equal:today', 'ddt.notes' => 'nullable|string|max:4000']);
+        $d = $r->validate(['version' => 'required|integer|min:1', 'creation_key' => 'required|uuid', 'items' => 'required|array|min:1|max:100', 'items.*.id' => 'required|integer|min:1|distinct', 'items.*.quantity' => 'required|integer|min:1|max:1000000', 'items.*.lot_number' => 'nullable|string|max:100', 'items.*.expires_on' => 'nullable|date', 'source_document_id' => 'nullable|integer|min:1', 'delivery_id' => 'nullable|integer|min:1', 'delivery_version' => 'required_with:delivery_id|integer|min:1', 'ddt' => 'nullable|array:number,document_date,received_on,notes', 'ddt.number' => 'required_with:ddt|string|max:100', 'ddt.document_date' => 'required_with:ddt|date_format:Y-m-d', 'ddt.received_on' => 'required_with:ddt|date_format:Y-m-d|after_or_equal:ddt.document_date|before_or_equal:'.now(app(TenantContext::class)->membership()->shop->timezone ?: 'UTC')->toDateString(), 'ddt.notes' => 'nullable|string|max:4000']);
         if (! empty($d['source_document_id'])) {
             $this->permit('files.read');
             FinancialVisibility::require(FinancialVisibility::COST);

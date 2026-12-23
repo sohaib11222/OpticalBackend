@@ -107,6 +107,7 @@ Route::get('inventory/batches', [ProcurementController::class, 'batches']);
 Route::get('purchase-orders', [ProcurementController::class, 'purchaseOrders']);
 Route::post('purchase-orders', [ProcurementController::class, 'createPurchaseOrder']);
 Route::get('purchase-orders/{id}', [ProcurementController::class, 'purchaseOrder'])->whereNumber('id');
+Route::patch('purchase-orders/{id}', [ProcurementController::class, 'updatePurchaseOrder'])->whereNumber('id');
 Route::post('purchase-orders/{id}/transition', [ProcurementController::class, 'transitionPurchaseOrder'])->whereNumber('id');
 Route::post('purchase-orders/{id}/receive', [ProcurementController::class, 'receivePurchaseOrder'])->whereNumber('id');
 Route::post('purchase-orders/{id}/return', [ProcurementController::class, 'returnPurchaseOrder'])->whereNumber('id');
@@ -237,3 +238,5 @@ Route::get('record-output/{module}', [RecordOutputController::class, 'output'])-
 require __DIR__.'/supplier_deliveries.php';
 require __DIR__.'/supplier_invoices.php';
 require __DIR__.'/business_documents.php';
+require __DIR__.'/stock_entries.php';
+Route::get('administration/fiscal-document-options', [FinancialAdministrationController::class, 'fiscalOptions']);

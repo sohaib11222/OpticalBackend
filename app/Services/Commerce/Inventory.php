@@ -121,6 +121,7 @@ class Inventory
             ShopLock::acquire();
             $original = StockMovement::findOrFail($id);
             abort_unless(in_array($original->kind, ['receipt', 'adjustment']), 422, 'Only manual receipts and adjustments can be reversed here. Reverse sales through their order.');
+            abort_if($original->subject_type === 'stock_entry', 422, 'Correct grouped stock receipts from the stock entry register.');
             if ($old = $original->reversal()->first()) {
                 abort_unless($old->request_key === 'reverse:'.$d['creation_key'] && $old->reason === $d['reason'], 409, 'This movement has already been reversed.');
 

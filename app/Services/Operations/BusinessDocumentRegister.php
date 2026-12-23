@@ -195,10 +195,12 @@ class BusinessDocumentRegister
             $f = PrivateFile::visibleDocumentMetadata()->where('category','document')->where('scan_status','clean')->whereNull('archived_at')->whereNull('customer_id')->whereNull('optical_record_id')->find($doc->attachment_id);
             if ($f) $attachment=['id'=>$f->id,'original_name'=>$f->filename];
         }
+        if ($source && !BusinessDocumentDetails::canPrice($doc->type)) $source['amount']=null;
         return [
             'id'=>$doc->id,'type'=>$doc->type,'number'=>$doc->number,'document_on'=>$doc->document_on->toDateString(),
-            'counterparty'=>$doc->counterparty,'notes'=>$doc->notes,'status'=>'registered',
-            'amount'=>$doc->amount_minor===null ? null : Money::decimal($doc->amount_minor,$doc->price_decimals),
+            'counterparty'=>BusinessDocumentDetails::canParty($doc->document_details['party']['type']??null)?$doc->counterparty:null,'notes'=>$doc->notes,'status'=>'registered',
+            'amount'=>$doc->amount_minor===null || !BusinessDocumentDetails::canPrice($doc->type) ? null : Money::decimal($doc->amount_minor,$doc->price_decimals),
+            'details'=>BusinessDocumentDetails::visible($doc->document_details,$doc->type),'price_decimals'=>$doc->price_decimals,
             'currency'=>$doc->currency,'version'=>$doc->version,'source_type'=>$source ? $doc->source_type : null,
             'source_id'=>$source ? $doc->source_id : null,'source'=>$source,'template_id'=>$doc->template_id,
             'template'=>$doc->template_snapshot,'template_values'=>$doc->template_values,
@@ -278,9 +280,27 @@ class BusinessDocumentRegister
             } else {
                 $minor=$amount===null ? null : Money::parse($amount,$currency,'amount');
             }
+            [$details,$structuredGross]=BusinessDocumentDetails::build($shop,$doc,$data,$source,$currency,$digits);
+            if ($structuredGross!==null) {
+                if ($amount!==null) abort_unless(Money::parse($amount,$currency,'amount')===$structuredGross,422,'Document amount must match the structured line total.');
+                $minor=$structuredGross;
+            }
+            if (!$source && !BusinessDocumentDetails::canPrice($data['type'])) {
+                // Restricted operators may maintain document metadata without
+                // overwriting hidden prices. Existing unchanged legacy amounts
+                // are accepted, but never disclosed.
+                if ($amount!==null) abort_unless($id && $minor===$doc->amount_minor,403,'Document prices are not included in your permissions.');
+                $minor=$doc->amount_minor;
+            }
+            if ($source && $details && !in_array($sourceType,['fiscal_document','order','payment'],true)) {
+                if ($amount!==null) abort_unless($id && $minor===$doc->amount_minor,422,'Linked stock documents do not create financial amounts.');
+                $minor=$id ? $doc->amount_minor : null;
+            }
+            $counterparty=$details['party']['name']??$data['counterparty']??null;
+            if ($id && !BusinessDocumentDetails::canParty($doc->document_details['party']['type']??null)) $counterparty=$doc->counterparty;
             $doc->fill([
                 'type'=>$data['type'],'number'=>$number,'number_key'=>$key,'document_year'=>$year,'document_on'=>$data['document_on'],
-                'counterparty'=>$data['counterparty']??null,'notes'=>$data['notes']??null,'amount_minor'=>$minor,'currency'=>$currency,'price_decimals'=>$digits,
+                'counterparty'=>$counterparty,'document_details'=>$details,'notes'=>$data['notes']??null,'amount_minor'=>$minor,'currency'=>$currency,'price_decimals'=>$digits,
                 'source_type'=>$sourceType,'source_id'=>$sourceId,'source_snapshot'=>$doc->source_snapshot ?? ($source ? $this->sourceItem($sourceType,$source) : null),'attachment_id'=>$attachmentId,'template_id'=>$templateId,
                 'template_snapshot'=>$snapshot,'template_values'=>$values,'version'=>$id ? $doc->version+1 : 1,'created_by'=>$doc->created_by??$actor,
             ])->save();

@@ -158,6 +158,52 @@ class BusinessDocumentRegisterTest extends TestCase
         $this->patchJson(self::URL.'/'.$doc['id'],array_replace($payload,['amount'=>'20.00','version'=>1]))->assertOk()->assertJsonPath('data.amount','20.00');
     }
 
+    public function test_structured_register_uses_exact_line_totals_and_immutable_master_snapshot(): void
+    {
+        $supplier=$this->postJson('/api/v1/suppliers',['code'=>'BD-S','name'=>'Supplier snapshot','kind'=>'supplier','vat_number'=>'REAL-ENTRY','tax_code'=>'FISCAL-ID','address'=>'Via Example','active'=>true])->assertCreated()->json('data.id');
+        $body=array_replace($this->payload('internal_document','STRUCT-1'),['amount'=>null,'details'=>[
+            'company'=>['name'=>'Actual company','address'=>'Via Roma 1','vat_number'=>'ACTUAL-ID'],
+            'party'=>['type'=>'supplier','id'=>$supplier,'name'=>'Client supplied wrong name'],
+            'lines'=>[['reference'=>'F-001','description'=>'Frames','quantity'=>3,'unit_price'=>'10.05','vat_basis_points'=>2200],['description'=>'Accessory','quantity'=>1,'unit_price'=>'1.02','vat_basis_points'=>400]],
+            'payment'=>['method'=>'bank_transfer','terms'=>'30 days','due_on'=>'2027-01-21'],
+        ]]);
+        $doc=$this->postJson(self::URL,$body)->assertCreated()->assertJsonPath('data.amount','37.84')
+            ->assertJsonPath('data.details.totals.net','31.17')->assertJsonPath('data.details.totals.vat','6.67')
+            ->assertJsonPath('data.details.party.name','Supplier snapshot')->assertJsonPath('data.details.party.vat_number','REAL-ENTRY')
+            ->assertJsonPath('data.details.payment.due_on','2027-01-21')->json('data');
+        DB::table('suppliers')->where('id',$supplier)->update(['name'=>'Renamed supplier']);
+        $this->patchJson(self::URL.'/'.$doc['id'],$body+['version'=>1])->assertOk()->assertJsonPath('data.details.party.name','Supplier snapshot')->assertJsonPath('data.version',2);
+        $this->patchJson(self::URL.'/'.$doc['id'],$body+['version'=>1])->assertConflict();
+        $this->postJson(self::URL,array_replace($body,['number'=>'STRUCT-BAD','amount'=>'999.00']))->assertUnprocessable();
+        $bad=$body; $bad['number']='STRUCT-BAD';$bad['details']['lines'][0]['vat_basis_points']=null;
+        $this->postJson(self::URL,$bad)->assertUnprocessable();
+        foreach(['orders','stock_movements','fiscal_documents','payment_entries','cash_movements','payables'] as $table) $this->assertDatabaseCount($table,0);
+        $this->login($this->user($this->shop,['financial.accounting','accounting.read','accounting.write']));
+        $this->getJson(self::URL.'/'.$doc['id'])->assertOk()->assertJsonPath('data.amount',null)->assertJsonPath('data.details.party',null)
+            ->assertJsonMissingPath('data.details.lines.0.unit_price')->assertJsonMissingPath('data.details.totals');
+        $this->getJson(self::URL.'?q=Supplier%20snapshot')->assertOk()->assertJsonCount(0,'data');
+        $this->patchJson(self::URL.'/'.$doc['id'],array_replace($body,['version'=>2,'details'=>['company'=>['name'=>'Updated issuer']],'amount'=>null]))->assertOk()->assertJsonPath('data.version',3)->assertJsonPath('data.details.party',null);
+        $this->assertDatabaseHas('business_documents',['id'=>$doc['id'],'amount_minor'=>3784]);
+        $this->postJson(self::URL,array_replace($body,['number'=>'STRUCT-DENIED','details'=>array_replace($body['details'],['party'=>['type'=>'none']])]))->assertForbidden();
+        $this->login($this->user($this->shop()));
+        $this->postJson(self::URL,array_replace($body,['number'=>'STRUCT-OTHER']))->assertNotFound();
+    }
+
+    public function test_linked_source_rejects_manual_lines_and_preserves_snapshot(): void
+    {
+        $f=$this->postJson('/api/v1/administration/fiscal-documents',['document_type'=>'invoice','amount'=>'15.00','payload'=>['lines'=>[['description'=>'Original line','amount'=>'15.00']]]])->assertCreated()->json('data');
+        $data=array_replace($this->payload('retail_invoice','STRUCT-LINK'),['amount'=>null,'source_type'=>'fiscal_document','source_id'=>$f['id'],'details'=>['company'=>['name'=>'Actual company']]]);
+        $tampered=$data;$tampered['details']['lines']=[['description'=>'Fake row','quantity'=>1,'unit_price'=>'1.00','vat_basis_points'=>0]];
+        $this->postJson(self::URL,$tampered)->assertUnprocessable();
+        $doc=$this->postJson(self::URL,$data)->assertCreated()->assertJsonPath('data.amount','15.00')
+            ->assertJsonPath('data.details.source_derived',true)->assertJsonPath('data.details.lines.0.description','Original line')->assertJsonPath('data.details.lines.0.source_amount','15.00')->json('data');
+        DB::table('fiscal_documents')->where('id',$f['id'])->update(['payload'=>json_encode(['lines'=>[['description'=>'New draft line','amount'=>'15.00']]])]);
+        $this->patchJson(self::URL.'/'.$doc['id'],$data+['version'=>1])->assertOk()->assertJsonPath('data.details.lines.0.description','Original line');
+        $this->getJson(self::URL.'/'.$doc['id'])->assertOk()->assertJsonPath('data.details.lines.0.description','Original line');
+        $this->assertDatabaseCount('fiscal_documents',1);
+        $this->assertDatabaseCount('stock_movements',0);
+    }
+
     public function test_attachment_scope_scan_status_and_file_permissions(): void
     {
         $file=['shop_id'=>$this->shop->id,'storage_key'=>'doc-a.pdf','filename'=>'doc-a.pdf','mime'=>'application/pdf','size'=>5,'title'=>'Business document','category'=>'document','scan_status'=>'pending'];

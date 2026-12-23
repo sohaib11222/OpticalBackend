@@ -24,7 +24,11 @@ class BusinessDocumentController extends Controller
             ->when($data['template_id']??null,fn($q,$v)=>$q->where('template_id',$v));
         if ($term=$data['q']??$data['search']??null) {
             $like='%'.str_replace(['!','%','_'],['!!','!%', '!_'],$term).'%';
-            $query->where(fn($q)=>$q->whereRaw("number LIKE ? ESCAPE '!'",[$like])->orWhereRaw("counterparty LIKE ? ESCAPE '!'",[$like]));
+            $restricted=array_values(array_filter(['customer','supplier'],fn($type)=>!\App\Services\Operations\BusinessDocumentDetails::canParty($type)));
+            $query->where(fn($q)=>$q->whereRaw("number LIKE ? ESCAPE '!'",[$like])->orWhere(function($party) use($like,$restricted) {
+                $party->whereRaw("counterparty LIKE ? ESCAPE '!'",[$like]);
+                if ($restricted) $party->where(fn($visible)=>$visible->whereNull('document_details->party->type')->orWhereNotIn('document_details->party->type',$restricted));
+            }));
         }
         return $query->orderByDesc('document_on')->orderByDesc('id')->paginate(30)->through(fn($doc)=>$register->serialize($doc));
     }
@@ -53,7 +57,22 @@ class BusinessDocumentController extends Controller
             'counterparty'=>'nullable|string|max:200','notes'=>'nullable|string|max:4000','amount'=>'nullable|string|max:24',
             'source_type'=>['nullable',Rule::in(Register::SOURCE_TYPES)],'source_id'=>'nullable|integer|min:1',
             'template_id'=>'nullable|integer|min:1','template_values'=>'nullable|array|max:40','attachment_id'=>'nullable|integer|min:1',
-            'version'=>$id?'required|integer|min:1':'prohibited','shop_id'=>'prohibited',
+            'details'=>'sometimes|required|array:company,party,lines,payment',
+            'details.company'=>'sometimes|required|array:name,address,vat_number,fiscal_code',
+            'details.company.name'=>'sometimes|required|string|max:200','details.company.address'=>'nullable|string|max:1000',
+            'details.company.vat_number'=>'nullable|string|max:40','details.company.fiscal_code'=>'nullable|string|max:40',
+            'details.party'=>'sometimes|required|array:type,id,name,address,vat_number,fiscal_code',
+            'details.party.type'=>'required_with:details.party|in:none,customer,supplier,external','details.party.id'=>'nullable|integer|min:1',
+            'details.party.name'=>'nullable|string|max:200','details.party.address'=>'nullable|string|max:1000',
+            'details.party.vat_number'=>'nullable|string|max:40','details.party.fiscal_code'=>'nullable|string|max:40',
+            'details.lines'=>'sometimes|array|max:100','details.lines.*'=>'required|array:reference,description,quantity,unit_price,vat_basis_points',
+            'details.lines.*.reference'=>'nullable|string|max:100','details.lines.*.description'=>'required|string|max:1000',
+            'details.lines.*.quantity'=>'required|integer|min:1|max:1000000','details.lines.*.unit_price'=>'nullable|string|max:24',
+            'details.lines.*.vat_basis_points'=>'nullable|integer|min:0|max:10000',
+            'details.payment'=>'sometimes|required|array:method,terms,due_on',
+            'details.payment.method'=>'nullable|string|max:40','details.payment.terms'=>'nullable|string|max:200',
+            'details.payment.due_on'=>'nullable|date_format:Y-m-d',
+                        'version'=>$id?'required|integer|min:1':'prohibited','shop_id'=>'prohibited',
         ]);
         $doc=$register->save($data,$request->user()->id,$id);
         return response()->json(['data'=>$register->serialize($doc)],$id?200:201);

@@ -111,4 +111,24 @@ class SupplierDeliveryWorkflowTest extends TestCase
         $this->assertDatabaseCount('stock_movements',2);
         $this->assertDatabaseHas('stock_balances',['product_id'=>$this->product,'on_hand'=>7]);
     }
+
+    public function test_receipt_dates_follow_shop_calendar_at_midnight():void
+    {
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2027-01-10 23:30:00','UTC'));
+        try {
+            DB::table('shops')->where('id',$this->shopId)->update(['timezone'=>'Europe/Rome']);
+            $this->login($this->owner);
+            $draft=$this->draft('MIDNIGHT-DDT');
+            $draft['document_date']='2027-01-11';
+            $draft['received_on']='2027-01-11';
+            $delivery=$this->postJson($this->url,$draft)->assertCreated()->json('data');
+            $this->postJson($this->url,array_replace($draft,['number'=>'FUTURE','creation_key'=>$this->key(),'received_on'=>'2027-01-12']))->assertUnprocessable();
+            $po=$this->postJson('/api/v1/purchase-orders',['supplier_id'=>$this->supplier,'location_id'=>$this->location,'creation_key'=>$this->key(),'items'=>[['product_id'=>$this->product,'quantity'=>2,'unit_cost'=>'5.00']]])->assertCreated()->json('data');
+            $po=$this->postJson('/api/v1/purchase-orders/'.$po['id'].'/transition',['action'=>'order','version'=>$po['version']])->assertOk()->json('data');
+            $receipt=['version'=>$po['version'],'creation_key'=>$this->key(),'ddt'=>['number'=>'MIDNIGHT-PO','document_date'=>'2027-01-11','received_on'=>'2027-01-11'],'items'=>[['id'=>$po['items'][0]['id'],'quantity'=>1,'lot_number'=>'MIDNIGHT-LOT']]];
+            $this->postJson('/api/v1/purchase-orders/'.$po['id'].'/receive',$receipt)->assertOk()->assertJsonPath('data.items.0.received_quantity',1);
+            $this->assertSame('2027-01-11',substr((string)DB::table('supplier_deliveries')->where('shop_id',$this->shopId)->where('number','MIDNIGHT-PO')->value('received_on'),0,10));
+            $this->assertSame('2027-01-11',substr((string)$delivery['received_on'],0,10));
+        } finally { $this->travelBack(); }
+    }
 }

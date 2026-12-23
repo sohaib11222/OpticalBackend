@@ -137,13 +137,38 @@ class FinancialAdministration
     {
         return DB::transaction(function () use ($data, $actor, $id) {
             $shop = ShopLock::acquire();
+            $structured=!empty($data['payload']['editor']);
+            $creationHash=null;
+            if (!$id && $structured) {
+                $creationHash=hash('sha256',json_encode($data,JSON_THROW_ON_ERROR));
+                if ($old=FiscalDocument::where('creation_key',$data['creation_key'])->first()) {
+                    abort_unless(hash_equals($old->creation_hash,$creationHash),409,'This document creation key was used with different details.');
+                    FiscalDraftData::requireSourceRights($old);
+                    return $old;
+                }
+            }
             $document = $id ? FiscalDocument::lockForUpdate()->findOrFail($id) : new FiscalDocument;
             abort_if($id && $document->status !== 'draft', 409, 'A finalized fiscal document cannot be edited. Issue a correction document instead.');
-            if ($id) abort_unless($document->version === (int) $data['version'], 409, 'Fiscal document changed. Refresh before saving.');
-            $amount = Money::parse($data['amount'], $shop->currency, 'amount');
-            if (! empty($data['customer_id'])) \App\Models\Customer::findOrFail($data['customer_id']);
-            if (! empty($data['order_id'])) \App\Models\Order::findOrFail($data['order_id']);
-            $document->fill(['customer_id' => $data['customer_id'] ?? null, 'order_id' => $data['order_id'] ?? null, 'document_type' => $data['document_type'], 'currency' => $shop->currency, 'price_decimals' => Money::precision($shop->currency), 'amount_minor' => $amount, 'payload' => $data['payload'], 'provider' => 'disabled', 'version' => $id ? $document->version + 1 : 1, 'created_by' => $document->created_by ?? $actor]);
+            if ($id) {
+                abort_unless($document->version === (int) $data['version'], 409, 'Fiscal document changed. Refresh before saving.');
+                FiscalDraftData::requireSourceRights($document);
+                abort_if(isset($document->payload['editor']) && !$structured,422,'Use the structured document editor for this draft.');
+            }
+            if ($structured) {
+                $fields=FiscalDraftData::normalize($data,$shop,$document);
+            } else {
+                $amount = Money::parse($data['amount'], $shop->currency, 'amount');
+                if (! empty($data['customer_id'])) { Access::require('customers.read'); \App\Models\Customer::findOrFail($data['customer_id']); }
+                if (! empty($data['order_id'])) {
+                    Access::require('orders.read'); Access::require('customers.read');
+                    $order=\App\Models\Order::findOrFail($data['order_id']);
+                    abort_if(!empty($data['customer_id']) && $order->customer_id !== (int)$data['customer_id'],422,'The selected order belongs to a different customer.');
+                }
+                $fields=['customer_id'=>$data['customer_id'] ?? null,'order_id'=>$data['order_id'] ?? null,'currency'=>$shop->currency,
+                    'price_decimals'=>Money::precision($shop->currency),'amount_minor'=>$amount,'payload'=>$data['payload']];
+            }
+            $document->fill([...$fields,'document_type'=>$data['document_type'],'provider'=>'disabled','version'=>$id ? $document->version + 1 : 1,'created_by'=>$document->created_by ?? $actor]);
+            if (!$id && $structured) $document->fill(['creation_key'=>$data['creation_key'],'creation_hash'=>$creationHash]);
             $document->save();
             Audit::record($id ? 'fiscal_document.updated' : 'fiscal_document.created', $shop->id, $actor, 'fiscal_document', $document->id);
 
@@ -157,6 +182,12 @@ class FinancialAdministration
             $shop = ShopLock::acquire();
             $document = FiscalDocument::lockForUpdate()->findOrFail($document->id);
             abort_unless($document->status === 'draft' && $document->version === $version, 409, 'Fiscal document changed or is already finalized.');
+            FiscalDraftData::requireSourceRights($document);
+            if ($document->order_id && isset($document->payload['editor'])) {
+                $order=\App\Models\Order::lockForUpdate()->findOrFail($document->order_id);
+                abort_unless(in_array($order->status,$document->document_type==='credit_note' ? ['reversed'] : ['confirmed','fulfilled'])
+                    && $order->total_minor===$document->amount_minor && $order->currency===$document->currency,409,'The linked order changed. Review the source before finalizing.');
+            }
             $shop->fiscal_sequence = (int) $shop->fiscal_sequence + 1;
             $shop->save();
             $document->forceFill(['number' => now($shop->timezone)->format('Y').'-'.str_pad((string) $shop->fiscal_sequence, 6, '0', STR_PAD_LEFT), 'status' => 'ready', 'finalized_at' => now(), 'version' => $document->version + 1])->save();

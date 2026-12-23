@@ -11,6 +11,7 @@ use App\Services\Commerce\Money;
 use App\Services\FinancialVisibility;
 use App\Services\Operations\Access;
 use App\Services\Operations\FinancialAdministration;
+use App\Services\Operations\FiscalDraftData;
 use App\Tenancy\TenantContext;
 use Illuminate\Http\Request;
 
@@ -73,17 +74,37 @@ class FinancialAdministrationController extends Controller
     {
         FinancialVisibility::require(FinancialVisibility::ACCOUNTING);
         Access::require('fiscal.read');
-        $data = $request->validate(['status' => 'nullable|in:draft,ready,submitted,accepted,rejected,void', 'page' => 'nullable|integer|min:1', 'id' => 'nullable|integer|min:1']);
-        return FiscalDocument::with(['customer:id,first_name,last_name', 'order:id,number'])->when($data['id'] ?? null, fn ($q, $v) => $q->whereKey($v))->when($data['status'] ?? null, fn ($q, $v) => $q->where('status', $v))->orderByDesc('id')->paginate(30);
+        $data = $request->validate(['status' => 'nullable|in:draft,ready,submitted,accepted,rejected,void', 'page' => 'nullable|integer|min:1', 'id' => 'nullable|integer|min:1', 'kind'=>'nullable|in:retail_invoice,wholesale_invoice,sales_credit_note,professional_receipt']);
+        $query = FiscalDocument::with(['customer:id,first_name,last_name', 'order:id,number'])->when($data['id'] ?? null, fn ($q, $v) => $q->whereKey($v))->when($data['status'] ?? null, fn ($q, $v) => $q->where('status', $v));
+        if (!empty($data['kind']) && empty($data['id'])) {
+            $kind=$data['kind'];
+            $query->where('document_type',FiscalDraftData::KINDS[$kind])->where(function ($q) use ($kind) {
+                $q->where('payload->editor->kind',$kind);
+                if ($kind !== 'wholesale_invoice') $q->orWhereNull('payload->editor->kind');
+            });
+        }
+        return $query->orderByDesc('id')->paginate(30)->through(fn($row)=>FiscalDraftData::projection($row));
+    }
+
+    public function fiscalOptions(Request $request)
+    {
+        FinancialVisibility::require(FinancialVisibility::ACCOUNTING);
+        Access::require('fiscal.read');
+        $data=$request->validate(['customer_id'=>'nullable|integer|min:1','order_id'=>'nullable|integer|min:1',
+            'customer_search'=>'nullable|string|max:100','order_search'=>'nullable|string|max:100']);
+        return ['data'=>FiscalDraftData::options($data)];
     }
 
     public function saveFiscal(Request $request, FinancialAdministration $finance, ?int $id = null)
     {
         FinancialVisibility::require(FinancialVisibility::ACCOUNTING);
         Access::require('fiscal.write');
-        $data = $request->validate(['customer_id' => 'nullable|integer|min:1', 'order_id' => 'nullable|integer|min:1', 'document_type' => 'required|in:invoice,receipt,credit_note', 'amount' => 'required|string|max:24', 'payload' => 'required|array', 'payload.lines' => 'required|array|min:1|max:100', 'payload.lines.*.description' => 'required|string|max:400', 'payload.lines.*.amount' => 'required|string|max:24', 'version' => $id ? 'required|integer|min:1' : 'prohibited']);
+        $structured=$request->filled('payload.editor');
+        $linked=$structured && $request->filled('order_id');
+        $data = $request->validate(['customer_id' => 'nullable|integer|min:1', 'order_id' => 'nullable|integer|min:1', 'document_type' => 'required|in:invoice,receipt,credit_note', 'amount' => 'required|string|max:24', 'payload' => 'required|array', 'payload.lines' => $linked ? 'prohibited' : 'required|array|min:1|max:100', 'payload.lines.*.description' => 'required|string|max:400', 'payload.lines.*.amount' => $structured ? 'sometimes|string|max:24' : 'required|string|max:24', 'version' => $id ? 'required|integer|min:1' : 'prohibited',
+            'creation_key'=>$id ? 'prohibited' : ($structured ? 'required|uuid' : 'prohibited'), ...FiscalDraftData::rules()]);
         $document = $finance->saveFiscal($data, $request->user()->id, $id);
-        return response()->json(['data' => $document], $id ? 200 : 201);
+        return response()->json(['data' => FiscalDraftData::projection($document)], $id ? 200 : 201);
     }
 
     public function finalizeFiscal(Request $request, FinancialAdministration $finance, int $id)
@@ -91,7 +112,7 @@ class FinancialAdministrationController extends Controller
         FinancialVisibility::require(FinancialVisibility::ACCOUNTING);
         Access::require('fiscal.write');
         $data = $request->validate(['version' => 'required|integer|min:1']);
-        return ['data' => $finance->finalizeFiscal(FiscalDocument::findOrFail($id), $data['version'], $request->user()->id)];
+        return ['data' => FiscalDraftData::projection($finance->finalizeFiscal(FiscalDocument::findOrFail($id), $data['version'], $request->user()->id))];
     }
 
     public function submitFiscal(int $id)

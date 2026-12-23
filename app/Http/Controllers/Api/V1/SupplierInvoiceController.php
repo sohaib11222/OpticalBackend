@@ -3,6 +3,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Services\AccessCatalog;
+use App\Services\Commerce\SupplierDocumentIdentity;
 use App\Services\FinancialVisibility;
 use App\Services\Operations\Access;
 use App\Services\Operations\SupplierInvoiceWorkflow as Workflow;
@@ -35,11 +36,22 @@ final class SupplierInvoiceController extends Controller
             $prefix.'basis'=>'required|in:invoice_date,end_of_month'];
     }
     private function vatRules(): array{return ['vat_rows'=>'required|array|min:1|max:300','vat_rows.*.description'=>'nullable|string|max:500','vat_rows.*.net_minor'=>'required|integer|min:0|max:9000000000000','vat_rows.*.vat_basis_points'=>'required|integer|min:0|max:10000'];}
+    private function detailRules(bool $allowDelivery=true):array
+    {
+        return [...SupplierDocumentIdentity::rules(),
+            'document_lines'=>'sometimes|nullable|array|min:1|max:300',
+            'document_lines.*'=>'array:description,quantity,unit_net_minor,vat_basis_points,source_delivery_line_id',
+            'document_lines.*.description'=>'required|string|max:500',
+            'document_lines.*.quantity'=>'required|integer|min:1|max:1000000',
+            'document_lines.*.unit_net_minor'=>'required|integer|min:0|max:9000000000000',
+            'document_lines.*.vat_basis_points'=>'required|integer|min:0|max:10000',
+            'document_lines.*.source_delivery_line_id'=>$allowDelivery?'nullable|integer|min:1|distinct':'prohibited'];
+    }
     private function invoiceRules(bool $update=false): array
     {
         return ['supplier_id'=>'required|integer|min:1','number'=>'required|string|max:100','invoice_date'=>'required|date_format:Y-m-d','received_on'=>'nullable|date_format:Y-m-d',
             'delivery_ids'=>'present|array|max:300','delivery_ids.*'=>'required|integer|min:1|distinct',
-            ...$this->vatRules(),'installments'=>'required|array|min:1|max:36','installments.*.due_on'=>'required|date_format:Y-m-d',
+            ...$this->vatRules(),...$this->detailRules(),'installments'=>'required|array|min:1|max:36','installments.*.due_on'=>'required|date_format:Y-m-d',
             'installments.*.amount_minor'=>'required|integer|min:1|max:9000000000000','installments.*.method'=>$this->method(),
             'payment_terms'=>'nullable|array:method,days,basis','payment_terms.method'=>['required_with:payment_terms',Rule::in(Workflow::METHODS)],
             'payment_terms.days'=>'required_with:payment_terms|array|min:1|max:36','payment_terms.days.*'=>'required|integer|min:0|max:1095|distinct',
@@ -49,11 +61,11 @@ final class SupplierInvoiceController extends Controller
     private function opRules():array{return ['version'=>'required|integer|min:1','creation_key'=>'required|uuid'];}
     private function paymentRules(bool $amount=true):array
     {
-        return [...$this->opRules(),'paid_on'=>'required|date_format:Y-m-d|before_or_equal:today','reference'=>'nullable|string|max:150',
+        return [...$this->opRules(),'paid_on'=>'required|date_format:Y-m-d|before_or_equal:'.now(app(TenantContext::class)->membership()->shop->timezone)->toDateString(),'reference'=>'nullable|string|max:150',
             'method'=>$amount?$this->method():['nullable',Rule::in(Workflow::METHODS)],'settlement_channel'=>['nullable',Rule::in(Workflow::CHANNELS)],
             ...($amount?['amount_minor'=>'required|integer|min:1|max:9000000000000','quick_settlement'=>'nullable|boolean']:[])];
     }
-    private function reversalRules():array{return [...$this->opRules(),'paid_on'=>'required|date_format:Y-m-d|before_or_equal:today','reason'=>'required|string|min:3|max:2000'];}
+    private function reversalRules():array{return [...$this->opRules(),'paid_on'=>'required|date_format:Y-m-d|before_or_equal:'.now(app(TenantContext::class)->membership()->shop->timezone)->toDateString(),'reason'=>'required|string|min:3|max:2000'];}
     private function filters(Request $r,array $statuses,array $extra=[]):array
     {
         return $r->validate(['supplier_id'=>'nullable|integer|min:1','status'=>['nullable',Rule::in($statuses)],'query'=>'nullable|string|max:100',
@@ -84,14 +96,20 @@ final class SupplierInvoiceController extends Controller
     public function advance(Workflow $w,int $id){$this->access();return ['data'=>$w->advance($id)];}
     public function createAdvance(Request $r,Workflow $w){$this->access('post');$rules=$this->paymentRules();unset($rules['version'],$rules['quick_settlement']);
         return response()->json(['data'=>$w->advance($w->createAdvance($r->validate([...$rules,'delivery_id'=>'required|integer|min:1']),$r->user()->id))],201);}
-    private function allocationRules():array{return [...$this->opRules(),'installment_id'=>'required|integer|min:1','installment_version'=>'nullable|integer|min:1','amount_minor'=>'required|integer|min:1|max:9000000000000','applied_on'=>'nullable|date_format:Y-m-d|before_or_equal:today'];}
+    private function allocationRules():array{return [...$this->opRules(),'installment_id'=>'required|integer|min:1','installment_version'=>'nullable|integer|min:1','amount_minor'=>'required|integer|min:1|max:9000000000000','applied_on'=>'nullable|date_format:Y-m-d|before_or_equal:'.now(app(TenantContext::class)->membership()->shop->timezone)->toDateString()];}
     public function applyAdvance(Request $r,Workflow $w,int $id){$this->access('post');return ['data'=>$w->advance($w->applyAdvance($id,$r->validate($this->allocationRules()),$r->user()->id))];}
     public function reverseAdvance(Request $r,Workflow $w,int $id){$this->access('post');return ['data'=>$w->advance($w->reverseAdvance($id,$r->validate($this->reversalRules()),$r->user()->id))];}
     public function credits(Request $r,Workflow $w){$this->access();return $w->credits($this->filters($r,['available','reversed']));}
     public function credit(Workflow $w,int $id){$this->access();return ['data'=>$w->credit($id)];}
     public function createCredit(Request $r,Workflow $w){$this->access('create');$d=$r->validate(['supplier_id'=>'required|integer|min:1','invoice_id'=>'nullable|integer|min:1','number'=>'required|string|max:100',
-        'credit_date'=>'required|date_format:Y-m-d','notes'=>'nullable|string|max:4000','source_document_id'=>'nullable|integer|min:1','creation_key'=>'required|uuid',...$this->vatRules()]);
+        'credit_date'=>'required|date_format:Y-m-d','notes'=>'nullable|string|max:4000','source_document_id'=>'nullable|integer|min:1','creation_key'=>'required|uuid',...$this->vatRules(),...$this->detailRules(false)]);
         return response()->json(['data'=>$w->credit($w->createCredit($d,$r->user()->id))],201);}
+    public function updateCredit(Request $r,Workflow $w,int $id){
+        $this->access('edit');
+        abort_if(array_diff(array_keys($r->all()),['version','notes','source_document_id']),422,'Only credit reference notes and attachment may be edited after registration.');
+        $d=$r->validate(['version'=>'required|integer|min:1','notes'=>'sometimes|nullable|string|max:4000','source_document_id'=>'sometimes|nullable|integer|min:1']);
+        return ['data'=>$w->credit($w->updateCredit($id,$d,$r->user()->id))];
+    }
     public function applyCredit(Request $r,Workflow $w,int $id){$this->access('post');return ['data'=>$w->credit($w->applyCredit($id,$r->validate($this->allocationRules()),$r->user()->id))];}
     public function reverseCredit(Request $r,Workflow $w,int $id){$this->access('post');return ['data'=>$w->credit($w->reverseCredit($id,$r->validate([...$this->opRules(),'reason'=>'required|string|min:3|max:2000']),$r->user()->id))];}
 }

@@ -92,4 +92,54 @@ class ProcurementWorkflowTest extends TestCase
         $this->getJson('/api/v1/private-files/'.$fileId)->assertForbidden();
         $this->postJson($receiptUrl, $original)->assertForbidden();
     }
+    public function test_purchase_order_document_draft_edit_preserves_number_inventory_payables_and_permissions(): void
+    {
+        $product=$this->product();
+        $supplier=$this->postJson('/api/v1/suppliers',['code'=>'DOCSUP','name'=>'Document supplier','kind'=>'supplier','vat_number'=>'IT12345678901','address'=>'Via Test 1','active'=>true])->assertCreated()->json('data');
+        $location=$this->getJson('/api/v1/stock-locations')->assertOk()->json('data.0');
+        $data=['supplier_id'=>$supplier['id'],'location_id'=>$location['id'],'document_on'=>'2026-12-23',
+            'expected_on'=>'2026-12-28','company_identity'=>['vat_number'=>'IT98765432109','tax_code'=>null],
+            'payment_method'=>'bank_transfer','payment_terms'=>'30 days','payment_due_on'=>'2027-01-22','notes'=>'Synthetic draft',
+            'creation_key'=>(string)Str::uuid(),'items'=>[['product_id'=>$product['id'],'quantity'=>3,'unit_cost'=>'10.25','description'=>'Three lenses','vat_basis_points'=>2200]]];
+        $po=$this->postJson('/api/v1/purchase-orders',$data)->assertCreated()
+            ->assertJsonPath('data.status','draft')->assertJsonPath('data.document_on','2026-12-23')
+            ->assertJsonPath('data.company_snapshot.vat_number','IT98765432109')
+            ->assertJsonPath('data.supplier_snapshot.vat_number','IT12345678901')
+            ->assertJsonPath('data.net_minor',3075)->assertJsonPath('data.vat_minor',677)
+            ->assertJsonPath('data.gross_minor',3752)->assertJsonPath('data.payment_due_on','2027-01-22')->json('data');
+        $url='/api/v1/purchase-orders/'.$po['id'];
+        $this->postJson('/api/v1/purchase-orders',$data)->assertCreated()->assertJsonPath('data.id',$po['id']);
+        $edit=$data;unset($edit['creation_key']);$edit['version']=$po['version'];$edit['items'][0]['quantity']=4;$edit['items'][0]['description']='Four lenses';
+        $edited=$this->patchJson($url,$edit)->assertOk()->assertJsonPath('data.number',$po['number'])->assertJsonPath('data.status','draft')
+            ->assertJsonPath('data.items.0.id',$po['items'][0]['id'])->assertJsonPath('data.items.0.description','Four lenses')
+            ->assertJsonPath('data.net_minor',4100)->assertJsonPath('data.vat_minor',902)->assertJsonPath('data.gross_minor',5002)->json('data');
+        $this->patchJson($url,$edit)->assertConflict();
+        $this->assertDatabaseCount('stock_movements',0);
+        $this->assertDatabaseCount('payables',0);
+        $this->assertDatabaseCount('cash_movements',0);
+        $this->assertDatabaseHas('audit_events',['action'=>'purchase_order.updated','subject_id'=>$po['id']]);
+        $edit['version']=$edited['version'];
+        $bad=$edit;$bad['payment_due_on']='2026-12-22';
+        $this->patchJson($url,$bad)->assertUnprocessable();
+        $posted=$this->postJson($url.'/transition',['action'=>'order','version'=>$edited['version']])->assertOk()->json('data');
+        $edit['version']=$posted['version'];
+        $this->patchJson($url,$edit)->assertConflict();
+
+        $shopId=ShopMembership::where('user_id',$this->owner->id)->value('shop_id');
+        $operator=User::factory()->create(['password'=>'TestingPassword123!']);
+        ShopMembership::create(['shop_id'=>$shopId,'user_id'=>$operator->id,'role_id'=>Role::where('name','operator_warehouse')->value('id'),
+            'permission_overrides'=>['procurement.read'=>true,'procurement.write'=>true,'procurement.edit'=>true,'financial.cost'=>false,'financial.accounting'=>false]]);
+        Auth::forgetGuards();$this->postJson('/api/v1/auth/login',['email'=>$operator->email,'password'=>'TestingPassword123!'])->assertOk();
+        Auth::forgetGuards();
+        $this->getJson($url)->assertOk()->assertJsonMissingPath('data.gross_minor')->assertJsonMissingPath('data.items.0.net_minor')->assertJsonMissingPath('data.payment_due_on');
+        $this->patchJson($url,$edit)->assertForbidden();
+        $other=User::factory()->create(['password'=>'TestingPassword123!']);
+        $otherShop=new Shop(['name'=>'Other shop']);$otherShop->status='active';$otherShop->save();
+        ShopMembership::create(['shop_id'=>$otherShop->id,'user_id'=>$other->id,'role_id'=>Role::where('name','owner')->value('id')]);
+        Auth::forgetGuards();$this->postJson('/api/v1/auth/login',['email'=>$other->email,'password'=>'TestingPassword123!'])->assertOk();
+        Auth::forgetGuards();
+        $this->getJson($url)->assertNotFound();
+        $this->patchJson($url,$edit)->assertNotFound();
+    }
+
 }
