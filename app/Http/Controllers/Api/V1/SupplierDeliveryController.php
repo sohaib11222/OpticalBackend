@@ -3,7 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
-use App\Models\{Product,PurchaseOrder,StockLocation,Supplier,SupplierDelivery,SupplierCatalogueItem};
+use App\Models\{Product,PurchaseOrder,StockBalance,StockLocation,Supplier,SupplierDelivery,SupplierCatalogueItem};
 use App\Services\{AccessCatalog,FinancialVisibility};
 use App\Services\Commerce\{SupplierDeliveries,SupplierDocumentIdentity,SupplierCatalogueReceiving,WarehouseProduct};
 use App\Tenancy\TenantContext;
@@ -76,13 +76,15 @@ class SupplierDeliveryController extends Controller
     public function options(Request $r)
     {
         $this->permitRead();
-        $d=$r->validate(['search'=>'nullable|string|max:100','supplier_id'=>'nullable|integer|min:1','warehouse_category'=>'nullable|in:optical_frames,sunglasses,ophthalmic_lenses,contact_lenses,contact_lens_solutions,accessories_spare_parts,other_products']);
+        $d=$r->validate(['search'=>'nullable|string|max:100','supplier_id'=>'nullable|integer|min:1','warehouse_category'=>'nullable|in:optical_frames,sunglasses,ophthalmic_lenses,contact_lenses,contact_lens_solutions,accessories_spare_parts,other_products','location_id'=>'nullable|integer|min:1']);
+        $location=isset($d['location_id'])?StockLocation::where('active',true)->findOrFail($d['location_id'])->id:null;
+        $canStock=app(TenantContext::class)->membership()->can('stock.read');
         $products=Product::where('status','!=','archived')->when($d['warehouse_category']??null,fn($q,$v)=>$q->where('warehouse_category',$v));
         if ($term=trim($d['search']??'')) {
             $exact=(clone $products)->where(fn($q)=>$q->whereIn('barcode',WarehouseProduct::equivalentGtins($term))->orWhere('internal_barcode',$term)->orWhereRaw('LOWER(sku) = ?',[mb_strtolower($term)])->orWhereRaw('LOWER(internal_code) = ?',[mb_strtolower($term)]));
             $products=$exact->exists()?$exact:$products->where(fn($q)=>$q->where('name','like','%'.$term.'%')->orWhere('sku','like','%'.$term.'%'));
         }
-        $products=$products->orderBy('name')->limit(50)->get(['id','name','sku','barcode','internal_code','internal_barcode','brand','cost_minor','vat_rate','price_decimals','currency','price_minor','average_cost_minor','warehouse_category']);
+        $products=$products->orderBy('name')->limit(50)->get(['id','name','sku','barcode','internal_code','internal_barcode','brand','cost_minor','vat_rate','price_decimals','currency','price_minor','average_cost_minor','warehouse_category','model','color','warehouse_attributes','sale_price_minor','low_stock_threshold','max_stock_threshold']);
         $shop=app(TenantContext::class)->membership()->shop;
         $catalogueItems=collect();
         if ($term && isset($d['supplier_id'])) {
@@ -92,6 +94,27 @@ class SupplierDeliveryController extends Controller
                 ->where(fn($q)=>$q->whereIn('barcode',WarehouseProduct::equivalentGtins($term))->orWhere('source_key',$term))
                 ->orderBy('id')->limit(51)->get()->map(fn($item)=>$catalogue->option($item,$shop));
         }
+        // Stock values describe the selected active location, or all locations
+        // when no location is supplied. Never expose quantities to an operator
+        // with accounting/procurement read alone.
+        $productIds=$products->pluck('id')->merge($catalogueItems->pluck('product_id')->filter())->unique()->values();
+        $stockProducts=collect(); $balances=collect();
+        if ($canStock && $productIds->isNotEmpty()) {
+            $stockProducts=Product::whereKey($productIds)->get(['id','low_stock_threshold','max_stock_threshold'])->keyBy('id');
+            $balances=StockBalance::whereIn('product_id',$productIds)->when($location,fn($q)=>$q->where('location_id',$location))
+                ->selectRaw('product_id, SUM(on_hand) AS quantity')->groupBy('product_id')->pluck('quantity','product_id');
+        }
+        foreach ($products as $product) {
+            $min=$product->low_stock_threshold; $max=$product->max_stock_threshold;
+            $product->makeHidden(['low_stock_threshold','max_stock_threshold']);
+            if ($canStock) $product->forceFill(['on_hand'=>(int)($balances[$product->id]??0),'stock_minimum'=>$min,'stock_maximum'=>$max]);
+        }
+        if ($canStock) $catalogueItems=$catalogueItems->map(function($item) use($stockProducts,$balances) {
+            $product=$stockProducts->get($item['product_id']);
+            if ($item['resolution']==='new') return $item+['on_hand'=>0,'stock_minimum'=>null,'stock_maximum'=>null];
+            if (! $product || $item['resolution']!=='existing') return $item;
+            return $item+['on_hand'=>(int)($balances[$product->id]??0),'stock_minimum'=>$product->low_stock_threshold,'stock_maximum'=>$product->max_stock_threshold];
+        });
         return ['data'=>['company'=>SupplierDocumentIdentity::company($shop),'catalogue_items'=>$catalogueItems,'suppliers'=>Supplier::where('kind','supplier')->where('active',true)->orderBy('name')->get(),'locations'=>StockLocation::where('active',true)->orderByDesc('is_default')->orderBy('name')->get(),'products'=>$products,'purchase_orders'=>PurchaseOrder::with('items.product')->whereIn('status',['ordered','partially_received'])->when($d['supplier_id']??null,fn($q,$v)=>$q->where('supplier_id',$v))->orderByDesc('id')->limit(100)->get()]];
     }
     public function show(int $id)
@@ -104,14 +127,14 @@ class SupplierDeliveryController extends Controller
         $this->permitWrite();
         $posted=$id && SupplierDelivery::findOrFail($id)->status!=='draft';
         $required=$posted?'prohibited':'required';
-        $d=$r->validate(['supplier_id'=>$required.'|integer|min:1','number'=>$required.'|string|max:100','document_date'=>$required.'|date_format:Y-m-d','received_on'=>$required.'|date_format:Y-m-d|after_or_equal:document_date|before_or_equal:'.now(app(TenantContext::class)->membership()->shop->timezone)->toDateString(),'location_id'=>$required.'|integer|min:1','purchase_order_id'=>($posted?'prohibited':'nullable').'|integer|min:1','notes'=>'nullable|string|max:4000','source_document_id'=>'nullable|integer|min:1','creation_key'=>$id?'prohibited':'required|uuid','version'=>$id?'required|integer|min:1':'prohibited','lines'=>$required.'|array|min:1|max:100','lines.*'=>'array:id,product_id,catalogue_item_id,catalogue_version,retail_price,purchase_order_item_id,quantity,lot_number,expires_on,unit_cost,vat_basis_points,description','lines.*.id'=>'nullable|integer|min:1|distinct','lines.*.product_id'=>'required_without:lines.*.catalogue_item_id|nullable|integer|min:1','lines.*.catalogue_item_id'=>'nullable|integer|min:1','lines.*.catalogue_version'=>'required_with:lines.*.catalogue_item_id|nullable|integer|min:1','lines.*.purchase_order_item_id'=>'nullable|integer|min:1','lines.*.quantity'=>'required|integer|min:1|max:1000000','lines.*.lot_number'=>'nullable|string|max:100','lines.*.expires_on'=>'nullable|date_format:Y-m-d','lines.*.unit_cost'=>'nullable|string|max:24','lines.*.retail_price'=>'nullable|string|max:24','lines.*.vat_basis_points'=>'nullable|integer|min:0|max:10000','lines.*.description'=>'nullable|string|max:500',...SupplierDocumentIdentity::rules()]);
+        $d=$r->validate(['supplier_id'=>$required.'|integer|min:1','number'=>$required.'|string|max:100','document_date'=>$required.'|date_format:Y-m-d','received_on'=>$required.'|date_format:Y-m-d|after_or_equal:document_date|before_or_equal:'.now(app(TenantContext::class)->membership()->shop->timezone)->toDateString(),'location_id'=>$required.'|integer|min:1','purchase_order_id'=>($posted?'prohibited':'nullable').'|integer|min:1','declared_quantity'=>($posted?'prohibited':'nullable').'|integer|min:0|max:100000000','discrepancy_reason'=>'prohibited','notes'=>'nullable|string|max:4000','source_document_id'=>'nullable|integer|min:1','creation_key'=>$id?'prohibited':'required|uuid','version'=>$id?'required|integer|min:1':'prohibited','lines'=>$required.'|array|min:1|max:100','lines.*'=>'array:id,product_id,catalogue_item_id,catalogue_version,retail_price,purchase_order_item_id,quantity,lot_number,expires_on,unit_cost,vat_basis_points,description','lines.*.id'=>'nullable|integer|min:1|distinct','lines.*.product_id'=>'required_without:lines.*.catalogue_item_id|nullable|integer|min:1','lines.*.catalogue_item_id'=>'nullable|integer|min:1','lines.*.catalogue_version'=>'required_with:lines.*.catalogue_item_id|nullable|integer|min:1','lines.*.purchase_order_item_id'=>'nullable|integer|min:1','lines.*.quantity'=>'required|integer|min:1|max:1000000','lines.*.lot_number'=>'nullable|string|max:100','lines.*.expires_on'=>'nullable|date_format:Y-m-d','lines.*.unit_cost'=>'nullable|string|max:24','lines.*.retail_price'=>'nullable|string|max:24','lines.*.vat_basis_points'=>'nullable|integer|min:0|max:10000','lines.*.description'=>'nullable|string|max:500',...SupplierDocumentIdentity::rules()]);
         abort_if($posted && array_key_exists('company_identity',$d),422,'Document identity is locked after confirmation.');
         return response()->json(['data'=>$this->details($service->save($d,$r->user()->id,$id))],$id?200:201);
     }
     public function confirm(Request $r,SupplierDeliveries $service,int $id)
     {
         $this->permitWrite();
-        $d=$r->validate(['version'=>'required|integer|min:1','creation_key'=>'required|uuid']);
+        $d=$r->validate(['version'=>'required|integer|min:1','creation_key'=>'required|uuid','discrepancy_reason'=>'nullable|string|min:3|max:2000']);
         return ['data'=>$this->details($service->confirm($id,$d,$r->user()->id))];
     }
     public function correct(Request $r,SupplierDeliveries $service,int $id)

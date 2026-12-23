@@ -40,10 +40,12 @@ final class SupplierInvoiceController extends Controller
     {
         return [...SupplierDocumentIdentity::rules(),
             'document_lines'=>'sometimes|nullable|array|min:1|max:300',
-            'document_lines.*'=>'array:description,quantity,unit_net_minor,vat_basis_points,source_delivery_line_id',
+            'document_lines.*'=>'array:description,quantity,unit_net_minor,vat_basis_points,source_delivery_line_id'.($allowDelivery?',list_unit_net_minor,discount_basis_points':''),
             'document_lines.*.description'=>'required|string|max:500',
             'document_lines.*.quantity'=>'required|integer|min:1|max:1000000',
             'document_lines.*.unit_net_minor'=>'required|integer|min:0|max:9000000000000',
+            'document_lines.*.list_unit_net_minor'=>$allowDelivery?'sometimes|integer|min:0|max:9000000000000':'prohibited',
+            'document_lines.*.discount_basis_points'=>$allowDelivery?'sometimes|integer|min:0|max:10000':'prohibited',
             'document_lines.*.vat_basis_points'=>'required|integer|min:0|max:10000',
             'document_lines.*.source_delivery_line_id'=>$allowDelivery?'nullable|integer|min:1|distinct':'prohibited'];
     }

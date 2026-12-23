@@ -195,4 +195,37 @@ class SupplierInvoiceWorkflowTest extends TestCase
         $this->assertDatabaseCount('cash_movements',0);
         $this->assertDatabaseCount('payables',1);
     }
+    public function test_verified_discount_is_exact_optional_and_does_not_repost_stock():void
+    {
+        $ddt=$this->delivery();$stock=DB::table('stock_movements')->count();
+        $url=$this->base.'supplier-invoices';
+        $p=$this->payload('DISCOUNT-01',[$ddt['id']]);
+        $p['document_lines']=[['description'=>'Verified discounted frame','quantity'=>2,'list_unit_net_minor'=>5556,'discount_basis_points'=>1000,'unit_net_minor'=>5000,'vat_basis_points'=>2200,'source_delivery_line_id'=>$ddt['lines'][0]['id']]];
+        // The wrong metadata must fail even when the actual net and VAT rows agree.
+        $bad=$p;$bad['creation_key']=$this->key();$bad['document_lines'][0]['discount_basis_points']=999;
+        $this->postJson($url,$bad)->assertUnprocessable();
+        $bad=$p;$bad['creation_key']=$this->key();unset($bad['document_lines'][0]['discount_basis_points']);
+        $this->postJson($url,$bad)->assertUnprocessable();
+        $bad=$p;$bad['creation_key']=$this->key();$bad['document_lines'][0]['discount_basis_points']=10001;
+        $this->postJson($url,$bad)->assertUnprocessable();
+        $this->assertDatabaseCount('supplier_invoices',0);
+        $this->assertDatabaseCount('payables',0);
+        $draft=$this->postJson($url,$p)->assertCreated()->assertJsonPath('data.document_lines.0.list_unit_net_minor',5556)
+            ->assertJsonPath('data.document_lines.0.discount_basis_points',1000)->assertJsonPath('data.document_lines.0.unit_net_minor',5000)
+            ->assertJsonPath('data.document_lines.0.net_minor',10000)->assertJsonPath('data.document_lines.0.gross_minor',12200)->json('data');
+        $this->postJson($url,$p)->assertCreated()->assertJsonPath('data.id',$draft['id']);
+        $u=$p;unset($u['creation_key'],$u['document_lines']);$u['notes']='Metadata edit without changing discount';$u['version']=$draft['version'];
+        $draft=$this->putJson($url.'/'.$draft['id'],$u)->assertOk()->assertJsonPath('data.document_lines.0.discount_basis_points',1000)->json('data');
+        $receipt=$this->postJson($url.'/'.$draft['id'].'/confirm',['version'=>$draft['version'],'creation_key'=>$this->key()])->assertOk()
+            ->assertJsonPath('data.document_lines.0.list_unit_net_minor',5556)->assertJsonPath('data.gross_minor',12200)->assertJsonPath('data.balance_minor',12200)->json('data');
+        $this->getJson($url.'/'.$receipt['id'])->assertOk()->assertJsonPath('data.document_lines.0.discount_basis_points',1000);
+        $this->putJson($url.'/'.$receipt['id'],['version'=>$receipt['version'],'document_lines'=>$p['document_lines']])->assertUnprocessable();
+        $this->assertSame($stock,DB::table('stock_movements')->count());
+        $this->assertDatabaseCount('payables',1);$this->assertDatabaseCount('cash_movements',0);
+        // Historical and manual records without list metadata retain their original net-unit semantics.
+        $legacy=$this->payload('NO-DISCOUNT');$legacy['document_lines']=[['description'=>'Actual unit net only','quantity'=>2,'unit_net_minor'=>5000,'vat_basis_points'=>2200]];
+        $this->postJson($url,$legacy)->assertCreated()->assertJsonMissingPath('data.document_lines.0.list_unit_net_minor')->assertJsonMissingPath('data.document_lines.0.discount_basis_points');
+        $this->assertSame($stock,DB::table('stock_movements')->count());
+    }
+
 }

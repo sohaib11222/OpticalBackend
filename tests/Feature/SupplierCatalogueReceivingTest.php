@@ -61,9 +61,12 @@ class SupplierCatalogueReceivingTest extends TestCase
     public function test_catalogue_only_scan_and_draft_do_not_create_product_and_receipt_posts_once_even_as_warehouse_operator(): void
     {
         $item=$this->item();
+        $side=$this->postJson('/api/v1/stock-locations',['code'=>'SIDE','name'=>'Side warehouse','location_type'=>'warehouse','is_default'=>false,'active'=>true])->assertCreated()->json('data.id');
         $warehouse=$this->warehouse();$this->login($warehouse);
-        $this->getJson($this->url.'/options?supplier_id='.$this->supplier.'&search=04006381333931')->assertOk()
+        $this->getJson($this->url.'/options?supplier_id='.$this->supplier.'&search=04006381333931&location_id='.$this->location)->assertOk()
             ->assertJsonPath('data.catalogue_items.0.id',$item)->assertJsonPath('data.catalogue_items.0.resolution','new')
+            ->assertJsonPath('data.catalogue_items.0.on_hand',0)->assertJsonPath('data.catalogue_items.0.stock_minimum',null)
+            ->assertJsonPath('data.catalogue_items.0.stock_maximum',null)
             ->assertJsonPath('data.catalogue_items.0.requires_cost',false)->assertJsonMissingPath('data.catalogue_items.0.cost_minor')
             ->assertJsonMissingPath('data.catalogue_items.0.retail_price_minor')->assertJsonMissingPath('data.catalogue_items.0.vat_basis_points');
         $this->assertDatabaseCount('products',0);
@@ -84,7 +87,14 @@ class SupplierCatalogueReceivingTest extends TestCase
         $this->assertDatabaseHas('stock_balances',['product_id'=>$product,'on_hand'=>3]);
         $this->assertDatabaseHas('stock_movements',['product_id'=>$product,'kind'=>'purchase_receipt','actor_id'=>$warehouse->id,'quantity_delta'=>3,'subject_type'=>'supplier_delivery']);
         $this->assertDatabaseHas('supplier_price_list_items',['product_id'=>$product,'supplier_catalogue_item_id'=>$item,'cost_minor'=>500]);
-        $this->getJson($this->url.'/options?supplier_id='.$this->supplier.'&search=SRC-123')->assertOk()->assertJsonPath('data.catalogue_items.0.resolution','existing')->assertJsonPath('data.catalogue_items.0.product_id',$product);
+        $this->getJson($this->url.'/options?supplier_id='.$this->supplier.'&search=SRC-123&location_id='.$this->location)->assertOk()
+            ->assertJsonPath('data.catalogue_items.0.resolution','existing')->assertJsonPath('data.catalogue_items.0.product_id',$product)
+            ->assertJsonPath('data.catalogue_items.0.on_hand',3)->assertJsonPath('data.catalogue_items.0.stock_minimum',0)
+            ->assertJsonMissingPath('data.catalogue_items.0.cost_minor');
+        $this->getJson($this->url.'/options?supplier_id='.$this->supplier.'&search=4006381333931&location_id='.$side)->assertOk()
+            ->assertJsonPath('data.catalogue_items.0.on_hand',0)->assertJsonPath('data.products.0.on_hand',0);
+        $this->getJson($this->url.'/options?supplier_id='.$this->supplier.'&search=4006381333931')->assertOk()
+            ->assertJsonPath('data.catalogue_items.0.on_hand',3)->assertJsonPath('data.products.0.on_hand',3);
         $later=$this->postJson($this->url,$this->draft($item,'DDT-2',['lot_number'=>'CATALOGUE-LOT-2']))->assertCreated()->json('data');
         $this->confirm($later)->assertOk()->assertJsonPath('data.lines.0.product_id',$product);
         $this->assertDatabaseCount('products',1);$this->assertDatabaseCount('stock_movements',2);

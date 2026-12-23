@@ -52,8 +52,8 @@ class SupplierCatalogueImportTest extends TestCase {
         $zip->close();
         return $path;
     }
-    private function upload(string $path) {
-        return $this->post($this->url('/imports/preview'),['file'=>new UploadedFile($path,'articoli.zip','application/zip',null,true)],['Accept'=>'application/json']);
+    private function upload(string $path,array $options=[]) {
+        return $this->post($this->url('/imports/preview'),['file'=>new UploadedFile($path,'articoli.zip','application/zip',null,true)]+$options,['Accept'=>'application/json']);
     }
     private function apply(string $path):array {
         $job=$this->upload($path)->assertOk()->json('data');
@@ -132,6 +132,34 @@ class SupplierCatalogueImportTest extends TestCase {
         $this->login($other,'owner');
         $this->getJson($this->url())->assertNotFound();
         $this->getJson($this->url('/imports/'.$job['id']))->assertNotFound();
+    }
+    public function test_category_tabs_and_skip_price_policy_are_frozen_non_destructive_and_idempotent():void {
+        $this->putJson($this->url('/profile'),$this->financialProfile())->assertOk();
+        $this->apply($this->zip([$this->line()]));
+        $updated=$this->zip([$this->line(self::A,'BLUE','00001111','00003333'),$this->line(self::B,'RED','00004444','00005555','OPTICAL')],'2026/12/20');
+        $preview=$this->upload($updated,['skip_purchase_prices'=>'1','skip_retail_prices'=>'1'])->assertOk()
+            ->assertJsonPath('data.skip_purchase_prices',true)->assertJsonPath('data.skip_retail_prices',true)->json('data');
+        $this->assertDatabaseHas('supplier_catalogue_items',['barcode'=>self::A,'cost_minor'=>1000,'retail_price_minor'=>2000]);
+        $this->postJson($this->url('/imports/'.$preview['id'].'/commit'))->assertOk();
+        $this->postJson($this->url('/imports/'.$preview['id'].'/commit'))->assertOk();
+        $this->upload($updated,['skip_purchase_prices'=>'1','skip_retail_prices'=>'1'])->assertOk()->assertJsonPath('data.id',$preview['id']);
+        $this->assertDatabaseHas('supplier_catalogue_items',['barcode'=>self::A,'cost_minor'=>1000,'retail_price_minor'=>2000,'price_a_raw'=>'00001111','price_b_raw'=>'00003333']);
+        $this->assertDatabaseHas('supplier_catalogue_items',['barcode'=>self::B,'cost_minor'=>null,'retail_price_minor'=>null]);
+        $this->getJson($this->url('?warehouse_categories[]=sunglasses'))->assertOk()->assertJsonPath('total',1)->assertJsonPath('data.0.barcode',self::A);
+        $this->getJson($this->url('?warehouse_categories[]=optical_frames'))->assertOk()->assertJsonPath('total',1)->assertJsonPath('data.0.barcode',self::B);
+        $this->getJson($this->url('?warehouse_categories[]=contact_lenses'))->assertOk()->assertJsonPath('total',0);
+        $this->getJson($this->url('?warehouse_categories[]=unknown'))->assertUnprocessable();
+        $this->upload($updated,['skip_purchase_prices'=>'not_boolean'])->assertUnprocessable();
+        $applied=$this->apply($updated); // same source with explicit normal import is a distinct import policy
+        $this->assertNotSame($preview['id'],$applied['id']);
+        $this->assertDatabaseHas('supplier_catalogue_items',['barcode'=>self::A,'cost_minor'=>1111,'retail_price_minor'=>3333]);
+        $this->assertDatabaseHas('supplier_catalogue_items',['barcode'=>self::B,'cost_minor'=>4444,'retail_price_minor'=>5555]);
+        $profile=$this->financialProfile(1);$profile['prices']['vat_basis_points']=400;
+        $this->putJson($this->url('/profile'),$profile)->assertOk();
+        $conflict=$this->upload($updated,['skip_purchase_prices'=>'1'])->assertOk()->assertJsonPath('data.counts.conflicts',2)->json('data.id');
+        $this->postJson($this->url('/imports/'.$conflict.'/commit'))->assertConflict();
+        $this->assertDatabaseCount('supplier_catalogue_items',2);
+        $this->assertDatabaseCount('products',0);$this->assertDatabaseCount('stock_balances',0);$this->assertDatabaseCount('stock_movements',0);
     }
     public function test_original_articoli_workload_when_attachment_available():void {
         $path=getenv('ARTICOLI_SAMPLE');

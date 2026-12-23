@@ -17,7 +17,7 @@ class SupplierDelivery extends Model
     }
     protected function casts(): array
     {
-        return ['document_identity'=>'array','document_date'=>'date:Y-m-d','received_on'=>'date:Y-m-d','confirmed_at'=>'datetime','version'=>'integer','net_minor'=>'integer','vat_minor'=>'integer','gross_minor'=>'integer','price_decimals'=>'integer','quantity_total'=>'integer','returned_quantity_total'=>'integer'];
+        return ['document_identity'=>'array','document_date'=>'date:Y-m-d','received_on'=>'date:Y-m-d','confirmed_at'=>'datetime','version'=>'integer','net_minor'=>'integer','vat_minor'=>'integer','gross_minor'=>'integer','price_decimals'=>'integer','quantity_total'=>'integer','returned_quantity_total'=>'integer','declared_quantity'=>'integer'];
     }
     public function supplier() { return $this->belongsTo(Supplier::class); }
     public function location() { return $this->belongsTo(StockLocation::class,'location_id'); }

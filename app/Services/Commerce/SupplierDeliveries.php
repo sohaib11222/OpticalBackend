@@ -41,7 +41,7 @@ class SupplierDeliveries
             abort_if($normalized === '' || mb_strlen($normalized)>100,422,'Enter a valid delivery number.');
             $year=(int) substr($d['document_date'],0,4);
             if (SupplierDelivery::where('supplier_id',$supplier->id)->where('document_year',$year)->where('number_normalized',$normalized)->when($id,fn($q)=>$q->whereKeyNot($id))->exists()) throw ValidationException::withMessages(['number'=>'This supplier delivery number already exists for the year.']);
-            $delivery->fill(['document_identity'=>SupplierDocumentIdentity::capture($shop,$supplier,$d['company_identity']??null,$delivery->document_identity),'supplier_id'=>$supplier->id,'location_id'=>$d['location_id'],'purchase_order_id'=>$order?->id,'number'=>$number,'number_normalized'=>$normalized,'document_year'=>$year,'document_date'=>$d['document_date'],'received_on'=>$d['received_on'],'notes'=>$d['notes']??null,'source_document_id'=>array_key_exists('source_document_id',$d)?$d['source_document_id']:$delivery->source_document_id,'currency'=>$shop->currency,'price_decimals'=>Money::precision($shop->currency)]);
+            $delivery->fill(['document_identity'=>SupplierDocumentIdentity::capture($shop,$supplier,$d['company_identity']??null,$delivery->document_identity),'supplier_id'=>$supplier->id,'location_id'=>$d['location_id'],'purchase_order_id'=>$order?->id,'number'=>$number,'number_normalized'=>$normalized,'document_year'=>$year,'document_date'=>$d['document_date'],'received_on'=>$d['received_on'],'declared_quantity'=>array_key_exists('declared_quantity',$d)?$d['declared_quantity']:$delivery->declared_quantity,'notes'=>$d['notes']??null,'source_document_id'=>array_key_exists('source_document_id',$d)?$d['source_document_id']:$delivery->source_document_id,'currency'=>$shop->currency,'price_decimals'=>Money::precision($shop->currency)]);
             if (!$id) $delivery->fill(['creation_key'=>$d['creation_key'],'creation_hash'=>$hash,'created_by'=>$actor,'status'=>'draft','version'=>1]);
             else $delivery->version++;
             $delivery->save();
@@ -132,12 +132,25 @@ class SupplierDeliveries
         return DB::transaction(function() use($id,$d,$actor) {
             $shop=ShopLock::acquire();
             $delivery=SupplierDelivery::with('lines')->lockForUpdate()->findOrFail($id);
+            $providedReason=trim((string)($d['discrepancy_reason']??''));
             if ($delivery->status!=='draft') {
                 abort_unless($delivery->confirmation_key === strtolower($d['creation_key']),409,'This delivery is already confirmed.');
+                abort_unless(($delivery->discrepancy_reason??'') === $providedReason,409,'This confirmation key was already used with different discrepancy details.');
                 return $delivery;
             }
             abort_unless($delivery->version === (int)$d['version'],409,'Delivery changed. Refresh before confirmation.');
             $key=strtolower($d['creation_key']);
+            // Declared quantity is the historical DDT piece count, not the stock
+            // movement quantity. Only the saved actual lines can post inventory.
+            $actual=(int)$delivery->lines->sum('quantity');
+            $mismatch=$delivery->declared_quantity!==null && $delivery->declared_quantity!==$actual;
+            if ($mismatch) {
+                if (mb_strlen($providedReason)<3 || mb_strlen($providedReason)>2000) {
+                    throw ValidationException::withMessages(['discrepancy_reason'=>'Declared pieces differ from scanned quantity. Confirm the actual quantity and enter a discrepancy reason in the DDT receiving screen.']);
+                }
+            } elseif ($providedReason!=='') {
+                throw ValidationException::withMessages(['discrepancy_reason'=>'A discrepancy reason is allowed only when declared pieces differ from scanned quantity.']);
+            }
             abort_if(SupplierDelivery::where('confirmation_key',$key)->whereKeyNot($delivery->id)->exists(),409,'This confirmation key is already used for another delivery.');
             if ($delivery->purchase_order_id) abort_if(\App\Models\StockMovement::where('request_key','like','po:'.$delivery->purchase_order_id.':receipt:'.$key.':%')->exists(),409,'This purchase receipt has already been posted. Do not receive it again.');
             $order=$delivery->purchase_order_id ? PurchaseOrder::with('items')->lockForUpdate()->findOrFail($delivery->purchase_order_id):null;
@@ -184,8 +197,9 @@ class SupplierDeliveries
                 $order->version++; $order->save();
                 Audit::record('purchase_order.received',$shop->id,$actor,'purchase_order',$order->id);
             }
-            $delivery->fill(['status'=>'confirmed','confirmation_key'=>strtolower($d['creation_key']),'confirmed_at'=>now(),'confirmed_by'=>$actor,'version'=>$delivery->version+1])->save();
+            $delivery->fill(['status'=>'confirmed','confirmation_key'=>strtolower($d['creation_key']),'confirmed_at'=>now(),'confirmed_by'=>$actor,'discrepancy_reason'=>$mismatch?$providedReason:null,'version'=>$delivery->version+1])->save();
             Audit::record('supplier_delivery.confirmed',$shop->id,$actor,'supplier_delivery',$delivery->id);
+            if ($mismatch) Audit::record('supplier_delivery.discrepancy_confirmed',$shop->id,$actor,'supplier_delivery',$delivery->id);
             return $delivery->fresh();
         },3);
     }

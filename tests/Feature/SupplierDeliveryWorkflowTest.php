@@ -112,6 +112,77 @@ class SupplierDeliveryWorkflowTest extends TestCase
         $this->assertDatabaseHas('stock_balances',['product_id'=>$this->product,'on_hand'=>7]);
     }
 
+    public function test_declared_quantity_discrepancy_must_be_authorized_reasoned_and_idempotent():void
+    {
+        $payload=$this->draft('DDT-DISCREPANCY');
+        $payload['declared_quantity']=2;
+        $payload['lines'][0]['quantity']=4;
+        $this->postJson($this->url,array_replace($payload,['declared_quantity'=>-1]))->assertUnprocessable();
+        $this->postJson($this->url,array_replace($payload,['discrepancy_reason'=>'Unverified']))->assertUnprocessable();
+        $draft=$this->postJson($this->url,$payload)->assertCreated()->assertJsonPath('data.declared_quantity',2)
+            ->assertJsonPath('data.quantity_total',6)->assertJsonPath('data.discrepancy_reason',null)->json('data');
+        $this->assertDatabaseCount('stock_movements',0);
+        $this->assertDatabaseHas('stock_balances',['product_id'=>$this->product,'on_hand'=>0]);
+        $edit=$payload; unset($edit['creation_key'],$edit['declared_quantity']); $edit['version']=$draft['version'];
+        $draft=$this->putJson($this->url.'/'.$draft['id'],$edit)->assertOk()->assertJsonPath('data.declared_quantity',2)->json('data');
+        $id=$draft['id']; $confirm=['version'=>$draft['version'],'creation_key'=>$this->key()];
+        $this->postJson($this->url.'/'.$id.'/confirm',$confirm)->assertUnprocessable();
+        $this->postJson($this->url.'/'.$id.'/confirm',$confirm+['discrepancy_reason'=>'  '])->assertUnprocessable();
+        $this->postJson($this->url.'/'.$id.'/confirm',array_replace($confirm,['version'=>$draft['version']-1,'discrepancy_reason'=>'Six pieces counted']))->assertConflict();
+        $this->assertDatabaseCount('stock_movements',0);
+        $u=User::factory()->create(['password'=>'TestingPassword123!']);
+        ShopMembership::create(['shop_id'=>$this->shopId,'user_id'=>$u->id,'role_id'=>Role::where('name','operator_warehouse')->value('id'),'permission_overrides'=>['procurement.receive'=>false]]);
+        $this->login($u);
+        $this->postJson($this->url.'/'.$id.'/confirm',$confirm+['discrepancy_reason'=>'Six pieces counted'])->assertForbidden();
+        $this->assertDatabaseCount('stock_movements',0);
+        $warehouse=User::factory()->create(['password'=>'TestingPassword123!']);
+        ShopMembership::create(['shop_id'=>$this->shopId,'user_id'=>$warehouse->id,'role_id'=>Role::where('name','operator_warehouse')->value('id')]);
+        $this->login($warehouse);
+        $confirmed=$this->postJson($this->url.'/'.$id.'/confirm',$confirm+['discrepancy_reason'=>'Six pieces counted against printed two'])->assertOk()
+            ->assertJsonPath('data.status','confirmed')->assertJsonPath('data.confirmed_by',$warehouse->id)->assertJsonPath('data.declared_quantity',2)
+            ->assertJsonPath('data.quantity_total',6)->assertJsonPath('data.discrepancy_reason','Six pieces counted against printed two')->json('data');
+        $this->postJson($this->url.'/'.$id.'/confirm',$confirm+['discrepancy_reason'=>'Six pieces counted against printed two'])->assertOk();
+        $this->postJson($this->url.'/'.$id.'/confirm',$confirm+['discrepancy_reason'=>'Different explanation'])->assertConflict();
+        $this->postJson($this->url.'/'.$id.'/confirm',$confirm)->assertConflict();
+        $this->assertDatabaseCount('stock_movements',2);
+        $this->assertDatabaseHas('stock_balances',['product_id'=>$this->product,'on_hand'=>6]);
+        $this->assertDatabaseHas('audit_events',['shop_id'=>$this->shopId,'action'=>'supplier_delivery.discrepancy_confirmed','subject_id'=>$id,'actor_id'=>$warehouse->id]);
+        $this->assertSame(1,DB::table('audit_events')->where('shop_id',$this->shopId)->where('subject_type','supplier_delivery')->where('subject_id',$id)->where('action','supplier_delivery.discrepancy_confirmed')->count());
+        $this->putJson($this->url.'/'.$id,['version'=>$confirmed['version'],'declared_quantity'=>6])->assertUnprocessable();
+        $this->putJson($this->url.'/'.$id,['version'=>$confirmed['version'],'discrepancy_reason'=>'Another explanation'])->assertUnprocessable();
+        $this->getJson($this->url.'/'.$id)->assertOk()->assertJsonPath('data.discrepancy_reason','Six pieces counted against printed two');
+        $this->getJson($this->url.'/options?search=DDT-LENS&location_id='.$this->location)->assertOk()
+            ->assertJsonPath('data.products.0.on_hand',6)->assertJsonPath('data.products.0.stock_minimum',0)
+            ->assertJsonMissingPath('data.products.0.cost_minor')->assertJsonMissingPath('data.products.0.average_cost_minor');
+        $this->getJson($this->url.'/options?search=DDT-LENS&location_id=999999')->assertNotFound();
+        $reader=User::factory()->create(['password'=>'TestingPassword123!']);
+        ShopMembership::create(['shop_id'=>$this->shopId,'user_id'=>$reader->id,'role_id'=>Role::where('name','operator_warehouse')->value('id'),'permission_overrides'=>['stock.read'=>false]]);
+        $this->login($reader);
+        $this->getJson($this->url.'/options?search=DDT-LENS')->assertOk()->assertJsonMissingPath('data.products.0.on_hand')
+            ->assertJsonMissingPath('data.products.0.stock_minimum')->assertJsonMissingPath('data.products.0.low_stock_threshold');
+    }
+
+    public function test_matching_or_legacy_declared_pieces_and_po_link_keep_existing_posting_safeguards():void
+    {
+        $draft=$this->postJson($this->url,$this->draft('MATCH')+['declared_quantity'=>5])->assertCreated()->json('data');
+        $confirm=['version'=>$draft['version'],'creation_key'=>$this->key()];
+        $this->postJson($this->url.'/'.$draft['id'].'/confirm',$confirm+['discrepancy_reason'=>'Not a discrepancy'])->assertUnprocessable();
+        $this->postJson($this->url.'/'.$draft['id'].'/confirm',$confirm)->assertOk()->assertJsonPath('data.discrepancy_reason',null);
+        $po=$this->postJson('/api/v1/purchase-orders',['supplier_id'=>$this->supplier,'location_id'=>$this->location,'creation_key'=>$this->key(),'items'=>[['product_id'=>$this->product,'quantity'=>10,'unit_cost'=>'5.50']]])->assertCreated()->json('data');
+        $po=$this->postJson('/api/v1/purchase-orders/'.$po['id'].'/transition',['action'=>'order','version'=>$po['version']])->assertOk()->json('data');
+        $data=$this->draft('PO-COUNT');
+        $data['purchase_order_id']=$po['id']; $data['declared_quantity']=2;
+        $data['lines']=[['product_id'=>$this->product,'purchase_order_item_id'=>$po['items'][0]['id'],'quantity'=>6,'lot_number'=>'PO-MISMATCH']];
+        $delivery=$this->postJson($this->url,$data)->assertCreated()->json('data');
+        $poReceipt=['version'=>$po['version'],'creation_key'=>$this->key(),'delivery_id'=>$delivery['id'],'delivery_version'=>$delivery['version'],'items'=>[['id'=>$po['items'][0]['id'],'quantity'=>6,'lot_number'=>'PO-MISMATCH']]];
+        $this->postJson('/api/v1/purchase-orders/'.$po['id'].'/receive',$poReceipt)->assertUnprocessable();
+        $this->assertDatabaseCount('stock_movements',2);
+        $this->postJson($this->url.'/'.$delivery['id'].'/confirm',['version'=>$delivery['version'],'creation_key'=>$this->key(),'discrepancy_reason'=>'Counted six items'])->assertOk();
+        $this->assertDatabaseCount('stock_movements',3);
+        $this->assertDatabaseHas('stock_balances',['product_id'=>$this->product,'on_hand'=>11]);
+        $this->getJson('/api/v1/purchase-orders/'.$po['id'])->assertOk()->assertJsonPath('data.items.0.received_quantity',6);
+    }
+
     public function test_receipt_dates_follow_shop_calendar_at_midnight():void
     {
         $this->travelTo(\Illuminate\Support\Carbon::parse('2027-01-10 23:30:00','UTC'));

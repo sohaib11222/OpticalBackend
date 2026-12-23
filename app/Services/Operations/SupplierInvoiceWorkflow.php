@@ -112,6 +112,17 @@ final class SupplierInvoiceWorkflow
             $net=$qty*$unit;$tax=intdiv($net*$rate+5000,10000);$aggregate+=$net+$tax;
             abort_if($aggregate>Money::MAX_AMOUNT,422,'Document line amounts exceed the supported limit.');
             $entry=['description'=>$desc,'quantity'=>$qty,'unit_net_minor'=>$unit,'vat_basis_points'=>$rate,'net_minor'=>$net,'vat_minor'=>$tax,'gross_minor'=>$net+$tax];
+            // Optional, explicitly verified invoice discount metadata; preserve the existing actual-unit net and VAT ledger.
+            // Round once per unit, then multiply by the invoiced quantity. Never infer this list price from a DDT/catalogue.
+            $hasList=array_key_exists('list_unit_net_minor',$line);$hasDiscount=array_key_exists('discount_basis_points',$line);
+            abort_if($hasList!==$hasDiscount,422,'Enter both the verified list unit net and discount percentage, or omit both.');
+            if($hasList){
+                $list=(int)$line['list_unit_net_minor'];$discount=(int)$line['discount_basis_points'];
+                abort_if($line['list_unit_net_minor']===null || $line['discount_basis_points']===null || $list<0 || $list>Money::MAX_AMOUNT || $discount<0 || $discount>10000,422,'Invalid verified list price or discount percentage.');
+                $actualUnit=intdiv($list*(10000-$discount)+5000,10000);
+                abort_unless($actualUnit===$unit,422,'Discounted list price must match the actual unit net exactly (rounded per unit).');
+                $entry+=['list_unit_net_minor'=>$list,'discount_basis_points'=>$discount];
+            }
             $source=$line['source_delivery_line_id']??null;
             if($source){
                 $l=$this->q('supplier_delivery_lines')->where('id',$source)->whereIn('delivery_id',$deliveryIds)->first();

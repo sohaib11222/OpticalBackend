@@ -92,21 +92,21 @@ final class SupplierCatalogue {
     }
 
     /** Durable staging, in batches: catalogue commit or replay never changes stock, prices on local products, or historic documents. */
-    public function preview(int $supplier,string $path,string $filename,int $actor,ArticoliReader $reader): SupplierCatalogueImport {
+    public function preview(int $supplier,string $path,string $filename,int $actor,ArticoliReader $reader,bool $skipPurchase=false,bool $skipRetail=false): SupplierCatalogueImport {
         $hash=hash_file('sha256',$path);
-        return DB::transaction(function() use($supplier,$path,$filename,$actor,$reader,$hash){
+        return DB::transaction(function() use($supplier,$path,$filename,$actor,$reader,$hash,$skipPurchase,$skipRetail){
             $shop=ShopLock::acquire();
             Supplier::where('kind','supplier')->where('active',true)->findOrFail($supplier);
             $profile=$this->profile($supplier);
             abort_if($profile['prices'] && $profile['prices']['currency']!==$shop->currency,409,'Shop currency changed. Verify the supplier import profile again.');
             $latest=$this->lastImport($supplier);
-            $previous=SupplierCatalogueImport::where('supplier_id',$supplier)->where('hash',$hash)->where('profile_version',$profile['version'])
+            $previous=SupplierCatalogueImport::where('supplier_id',$supplier)->where('hash',$hash)->where('profile_version',$profile['version'])->where('skip_purchase_prices',$skipPurchase)->where('skip_retail_prices',$skipRetail)
                 ->where(fn($q)=>$q->where('status','committed')->orWhere(fn($q)=>$q->where('status','preview')->where('base_import_id',$latest?->id)))->orderByDesc('id')->first();
             if ($previous) return $previous;
             $counts=['total'=>0,'valid_ean'=>0,'created'=>0,'updated'=>0,'unchanged'=>0,'conflicts'=>0,'price_exceptions'=>0];
             $issues=$sample=$groups=$brands=$seenKeys=$seenBarcodes=$batch=[];
             $job=SupplierCatalogueImport::create(['supplier_id'=>$supplier,'filename'=>$filename,'hash'=>$hash,'profile_version'=>$profile['version'],'base_import_id'=>$latest?->id,
-                'status'=>'preview','counts'=>$counts,'groups'=>[],'brands'=>[],'issues'=>[],'sample'=>[],'created_by'=>$actor]);
+                'status'=>'preview','skip_purchase_prices'=>$skipPurchase,'skip_retail_prices'=>$skipRetail,'counts'=>$counts,'groups'=>[],'brands'=>[],'issues'=>[],'sample'=>[],'created_by'=>$actor]);
             $records=$reader->read($path); $date=null;
             foreach($records as $row=>$raw) {
                 if ($row===1) { $date=$raw['source_date']; continue; }
@@ -127,7 +127,7 @@ final class SupplierCatalogue {
                 $counts['conflicts']++; $this->issue($issues,1,[],'Older catalogue date cannot replace the current revision.');
             }
             // Repacked but identical DAT is the same revision. Remapping a verified profile is explicit.
-            $equivalent=SupplierCatalogueImport::where('supplier_id',$supplier)->where('source_hash',$sourceHash)->where('profile_version',$profile['version'])
+            $equivalent=SupplierCatalogueImport::where('supplier_id',$supplier)->where('source_hash',$sourceHash)->where('profile_version',$profile['version'])->where('skip_purchase_prices',$skipPurchase)->where('skip_retail_prices',$skipRetail)
                 ->where('status','committed')->first();
             if ($equivalent) {
                 DB::table('supplier_catalogue_import_rows')->where('shop_id',$shop->id)->where('import_id',$job->id)->delete();
@@ -153,6 +153,20 @@ final class SupplierCatalogue {
             $conflict=$entry['duplicate']?'Duplicate source key or EAN in this file.':null;
             if (($a && ($a->barcode!==$fields['barcode']||$a->source_key!==$fields['source_key'])) || ($b && $b->source_key!==$fields['source_key']) || ($a && $b && $a->id!==$b->id)) $conflict='Source key and EAN identity conflict with an existing catalogue item.';
             if (count($matches)>1 || ($target?->product_id && $matches!==[$target->product_id])) $conflict='Catalogue EAN conflicts with an existing local product identity.';
+            // Skipping a price retains the previously verified amount, not the new raw figure.
+            // Shared currency/decimal/VAT metadata must match to prevent reinterpretation.
+            foreach (['cost_minor'=>$job->skip_purchase_prices,'retail_price_minor'=>$job->skip_retail_prices] as $column=>$skip) {
+                if (!$skip) continue;
+                $previous=$target?->{$column};
+                if ($previous!==null && ($target->currency!==$fields['currency'] || $target->price_decimals!==$fields['price_decimals'] || $target->vat_basis_points!==$fields['vat_basis_points'])) {
+                    $conflict='Skipped verified price has different currency, precision or VAT metadata. Review the supplier profile before importing.';
+                }
+                $fields[$column]=$previous;
+            }
+            if ($job->skip_purchase_prices || $job->skip_retail_prices) {
+                $hashFields=array_diff_key($fields,['content_hash'=>true,'source_date'=>true]);
+                $fields['content_hash']=hash('sha256',json_encode($hashFields,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE));
+            }
             if ($conflict) { $action='conflict'; $counts['conflicts']++; $this->issue($issues,$row,$fields,$conflict); }
             else {
                 $action=!$target?'create':($target->content_hash===$fields['content_hash']?'unchanged':'update');
@@ -220,7 +234,7 @@ final class SupplierCatalogue {
                 }
                 // Only previously-import-owned legacy cost records are refreshed. Manual records are untouched.
                 $linkedOffers=SupplierCatalogueItem::where('supplier_id',$job->supplier_id)->whereIn('source_key',array_column($dbRows,'source_key'))->whereNotNull('product_id')->get();
-                $this->refreshOwnedPrices($linkedOffers,$shop->id);
+                if (!$job->skip_purchase_prices) $this->refreshOwnedPrices($linkedOffers,$shop->id);
             });
             $job->fill(['status'=>'committed','committed_at'=>now(),'committed_by'=>$actor])->save();
             $rows->delete();
