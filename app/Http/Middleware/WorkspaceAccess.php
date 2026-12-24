@@ -24,7 +24,7 @@ class WorkspaceAccess
         $action = null;
         if ($module) {
             $action = match ($method) {
-                'store', 'amend', 'move' => 'create', 'update', 'retry', 'reverse' => 'edit',
+                'store', 'storeComplete', 'amend', 'move' => 'create', 'update', 'retry', 'reverse' => 'edit',
                 'transition' => match ($r->route('action')) {
                     'cancel' => 'archive', 'confirm' => 'edit', default => null
                 },

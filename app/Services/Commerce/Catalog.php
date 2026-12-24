@@ -12,9 +12,9 @@ use Illuminate\Validation\ValidationException;
 
 class Catalog
 {
-    public function save(array $d, int $actor, ?int $id = null): array
+    public function save(array $d, int $actor, ?int $id = null, ?array $initialPhotoHashes = null): array
     {
-        return DB::transaction(function () use ($d, $actor, $id) {
+        return DB::transaction(function () use ($d, $actor, $id, $initialPhotoHashes) {
             $shop = ShopLock::acquire();
             abort_unless($shop->currency, 409, 'Set the shop currency in shop settings before creating products.');
             $category = ProductCategory::findOrFail($d['category_id']);
@@ -37,7 +37,7 @@ class Catalog
             $fields['price_decimals'] = Money::precision($shop->currency);
             // Hash the requested SKU (including automatic mode), never a newly generated value.
             $identity = array_intersect_key($d, array_flip(['parent_product_id', 'variation_attributes']));
-            $hash = hash('sha256', json_encode([$fields, (int) ($d['initial_quantity'] ?? 0), ...($identity ? [$identity] : [])], JSON_THROW_ON_ERROR));
+            $hash = hash('sha256', json_encode([$fields, (int) ($d['initial_quantity'] ?? 0), ...($identity ? [$identity] : []), ...($initialPhotoHashes === null ? [] : [['initial_photographs' => $initialPhotoHashes]])], JSON_THROW_ON_ERROR));
             if (! $id && ($previous = Product::where('creation_key', $d['creation_key'])->first())) {
                 abort_unless(hash_equals($previous->creation_hash, $hash), 409, 'This product request key was already used with different details.');
 

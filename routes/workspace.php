@@ -82,6 +82,7 @@ Route::patch('product-categories/{id}', [CatalogController::class, 'categorySave
 Route::post('warehouse/lenses/search', [\App\Http\Controllers\Api\V1\WarehouseLensController::class, 'search']);
 Route::get('products', [CatalogController::class, 'index']);
 Route::post('products', [CatalogController::class, 'store']);
+Route::post('products/complete', [CatalogController::class, 'storeComplete'])->middleware('throttle:uploads');
 Route::get('products/{id}', [CatalogController::class, 'show'])->whereNumber('id');
 Route::patch('products/{id}', [CatalogController::class, 'update'])->whereNumber('id');
 Route::patch('products/{id}/status', [CatalogController::class, 'status'])->whereNumber('id');

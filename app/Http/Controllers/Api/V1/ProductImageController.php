@@ -11,6 +11,7 @@ use App\Services\Commerce\ShopLock;
 use App\Services\Files\FileScanner;
 use App\Tenancy\TenantContext;
 use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -56,9 +57,9 @@ class ProductImageController extends Controller
      * queue worker is unavailable, while retaining the same MIME, size,
      * integrity and antivirus checks used by the queued job.
      */
-    private function process(ProductImage $image): ProductImage
+    private function process(ProductImage $image, ?string $displayKey = null, string $field = 'file'): ProductImage
     {
-        if (! config('documents.product_images_sync', true)) {
+        if ($displayKey === null && ! config('documents.product_images_sync', true)) {
             $this->queue($image);
 
             return $image;
@@ -66,7 +67,7 @@ class ProductImageController extends Controller
 
         try {
             (new ProcessProductImage($image->shop_id, $image->uploaded_by, $image->id))
-                ->handle(app(FileScanner::class));
+                ->process(app(FileScanner::class), $displayKey);
         } catch (\Throwable $e) {
             report($e);
             $fresh = ProductImage::find($image->id);
@@ -74,13 +75,18 @@ class ProductImageController extends Controller
             // ProcessProductImage records a failed state itself. Returning a
             // clear service error lets the UI explain what happened rather
             // than claiming an upload is still pending indefinitely.
-            abort(503, $fresh?->scan_status === 'failed'
+            abort(503, $displayKey === null && $fresh?->scan_status === 'failed'
                 ? 'The image was saved but could not be safety-processed. Please retry the photograph.'
                 : 'Image safety processing is temporarily unavailable. Please retry the photograph.');
         }
 
         $fresh = ProductImage::findOrFail($image->id);
-        abort_if($fresh->scan_status === 'rejected', 422, 'This image was rejected by the security scan. Choose a different photograph.');
+        if ($fresh->scan_status === 'rejected') {
+            if ($displayKey !== null) {
+                throw ValidationException::withMessages([$field => 'This image was rejected by the security scan. Choose a different photograph.']);
+            }
+            abort(422, 'This image was rejected by the security scan. Choose a different photograph.');
+        }
         abort_unless($fresh->scan_status === 'clean' && $fresh->display_key, 503, 'Image processing did not complete. Please retry the photograph.');
 
         return $fresh;
@@ -91,17 +97,8 @@ class ProductImageController extends Controller
         $this->permit('write');
         $d = $r->validate(['file' => 'required|file|max:10240', 'upload_key' => 'required|uuid', 'shop_id' => 'prohibited']);
         $file = $r->file('file');
-        $mime = $file->getMimeType();
-        $extension = strtolower($file->getClientOriginalExtension());
-        if (! in_array($mime, ['image/jpeg', 'image/png', 'image/webp']) || ! in_array($extension, ['jpg', 'jpeg', 'png', 'webp'])) {
-            throw ValidationException::withMessages(['file' => 'Choose a PNG, JPEG or WebP photograph.']);
-        }
-        $size = @getimagesize($file->getRealPath());
-        if (! $size || $size[0] * $size[1] > 25000000) {
-            throw ValidationException::withMessages(['file' => 'Image dimensions must not exceed 25 megapixels.']);
-        }
-        $hash = hash_file('sha256', $file->getRealPath());
-        $key = 'shops/'.app(TenantContext::class)->id().'/catalog/source/'.Str::uuid().match ($mime) { 'image/png' => '.png', 'image/webp' => '.webp', default => '.jpg' };
+        [$mime, $hash] = $this->inspect($file, 'file');
+        $key = $this->sourceKey($mime);
         $stored = false;
         try {
             $image = DB::transaction(function () use ($id, $d, $file, $mime, $hash, $key, &$stored, $r) {
@@ -114,14 +111,9 @@ class ProductImageController extends Controller
                     return $old;
                 }
                 abort_if($p->images()->whereNull('archived_at')->count() >= 100, 422, 'Up to one hundred current photographs are allowed per product family item.');
-                $stream = fopen($file->getRealPath(), 'rb');
-                try {
-                    Storage::disk('private')->put($key, $stream);
-                } finally {
-                    fclose($stream);
-                }$stored = true;
-                $image = ProductImage::create(['product_id' => $id, 'storage_key' => $key, 'filename' => mb_substr(preg_replace('/[\x00-\x1F\x7F\/\\\\]/', '_', basename($file->getClientOriginalName())), 0, 240), 'mime' => $mime, 'size' => $file->getSize(), 'sha256' => $hash, 'upload_key' => $d['upload_key'], 'uploaded_by' => $r->user()->id]);
-                Audit::record('product_image.uploaded', $p->shop_id, $r->user()->id, 'product_image', $image->id);
+                $stored = true;
+                $this->writeSource($file, $key);
+                $image = $this->createRecord($p, $file, $mime, $hash, $key, $d['upload_key'], $r->user()->id);
 
                 return $image->refresh();
             }, 3);
@@ -133,6 +125,82 @@ class ProductImageController extends Controller
         $image = $this->process($image);
 
         return response()->json(['data' => $image->toArray()], 201);
+    }
+
+    /**
+     * New product only. The outer catalogue transaction owns rollback and all
+     * storage keys; ordinary photo uploads retain their independent lifecycle.
+     */
+    public function storeInitial(Product $product, UploadedFile $file, string $field, int $actor, array &$written): ProductImage
+    {
+        $this->permit('write');
+        $this->permit('edit');
+        if (! DB::transactionLevel() || $product->status !== 'draft') {
+            throw new \LogicException('Initial photographs require an uncommitted product creation transaction.');
+        }
+        [$mime, $hash] = $this->inspect($file, $field);
+        $source = $this->sourceKey($mime);
+        // Unique names also protect a second transaction which might reuse a
+        // numeric ID rolled back by SQLite or another database.
+        $display = 'shops/'.app(TenantContext::class)->id().'/catalog/display/'.Str::uuid().($mime === 'image/jpeg' ? '.jpg' : '.png');
+        $written[] = $source;
+        $written[] = $display;
+        try {
+            $this->writeSource($file, $source);
+        } catch (\Throwable $e) {
+            report($e);
+            abort(503, 'Image storage is temporarily unavailable. Please retry the photograph.');
+        }
+        $image = $this->createRecord($product, $file, $mime, $hash, $source, (string) Str::uuid(), $actor);
+
+        return $this->process($image, $display, $field);
+    }
+
+    private function inspect(UploadedFile $file, string $field): array
+    {
+        $mime = $file->getMimeType();
+        $extension = strtolower($file->getClientOriginalExtension());
+        if (! in_array($mime, ['image/jpeg', 'image/png', 'image/webp']) || ! in_array($extension, ['jpg', 'jpeg', 'png', 'webp'])) {
+            throw ValidationException::withMessages([$field => 'Choose a PNG, JPEG or WebP photograph.']);
+        }
+        $size = @getimagesize($file->getRealPath());
+        if (! $size || $size[0] * $size[1] > 25000000) {
+            throw ValidationException::withMessages([$field => 'Image dimensions must not exceed 25 megapixels.']);
+        }
+
+        return [$mime, hash_file('sha256', $file->getRealPath())];
+    }
+
+    private function sourceKey(string $mime): string
+    {
+        return 'shops/'.app(TenantContext::class)->id().'/catalog/source/'.Str::uuid().match ($mime) {
+            'image/png' => '.png', 'image/webp' => '.webp', default => '.jpg'
+        };
+    }
+
+    private function writeSource(UploadedFile $file, string $key): void
+    {
+        $stream = fopen($file->getRealPath(), 'rb');
+        try {
+            if (! Storage::disk('private')->put($key, $stream)) {
+                throw new \RuntimeException('Image storage unavailable.');
+            }
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    private function createRecord(Product $product, UploadedFile $file, string $mime, string $hash, string $key, string $uploadKey, int $actor): ProductImage
+    {
+        $image = ProductImage::create([
+            'product_id' => $product->id, 'storage_key' => $key,
+            'filename' => mb_substr(preg_replace('/[\x00-\x1F\x7F\/\\\\]/', '_', basename($file->getClientOriginalName())), 0, 240),
+            'mime' => $mime, 'size' => $file->getSize(), 'sha256' => $hash,
+            'upload_key' => $uploadKey, 'uploaded_by' => $actor,
+        ]);
+        Audit::record('product_image.uploaded', $product->shop_id, $actor, 'product_image', $image->id);
+
+        return $image;
     }
 
     public function show(int $id)

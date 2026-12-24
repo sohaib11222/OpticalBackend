@@ -50,6 +50,12 @@ class ProcessProductImage implements ShouldQueue
 
     public function handle(FileScanner $scanner): void
     {
+        $this->process($scanner);
+    }
+
+    /** Initial product creation can supply a unique display key for rollback-safe storage. */
+    public function process(FileScanner $scanner, ?string $displayKey = null): void
+    {
         abort_unless(app(TenantContext::class)->membership()->can('products.write'), 403);
         $image = ProductImage::findOrFail($this->imageId);
         if (in_array($image->scan_status, ['clean', 'rejected']) || $image->archived_at) {
@@ -83,7 +89,8 @@ class ProcessProductImage implements ShouldQueue
             // Normalize WebP to PNG after scanning; preserve transparency and keep
             // the downstream Vista image API's PNG/JPEG contract unchanged.
             $displayMime = $image->mime === 'image/jpeg' ? 'image/jpeg' : 'image/png';
-            $display = 'shops/'.$this->shopId.'/catalog/display/'.$image->id.($displayMime === 'image/png' ? '.png' : '.jpg');
+            $display = $displayKey ?? ('shops/'.$this->shopId.'/catalog/display/'.$image->id.($displayMime === 'image/png' ? '.png' : '.jpg'));
+            abort_unless(str_starts_with($display, 'shops/'.$this->shopId.'/catalog/display/') && ! str_contains($display, '..'), 404);
             ob_start();
             try {
                 if ($displayMime === 'image/png') {
@@ -100,7 +107,9 @@ class ProcessProductImage implements ShouldQueue
             if (! $bytes || strlen($bytes) > 20 * 1024 * 1024) {
                 throw new \RuntimeException('Processed image exceeds safe limits.');
             }
-            $disk->put($display, $bytes);
+            if (! $disk->put($display, $bytes)) {
+                throw new \RuntimeException('Image display storage unavailable.');
+            }
             DB::transaction(function () use ($image, $display, $displayMime) {
                 ShopLock::acquire();
                 $fresh = ProductImage::lockForUpdate()->findOrFail($image->id);

@@ -16,6 +16,7 @@ use App\Services\FinancialVisibility;
 use App\Tenancy\TenantContext;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
@@ -149,6 +150,94 @@ class CatalogController extends Controller
             $this->permit('stock.write');
             $this->permit('stock.create');
         }[$p,$created] = $service->save($d, $r->user()->id);
+
+        return response()->json(['data' => $p], $created ? 201 : 200);
+    }
+
+    /**
+     * Complete local catalogue creation for the manual stock-entry editor.
+     * Existing draft, variation, catalogue import and publication routes are
+     * intentionally left unchanged.
+     */
+    public function storeComplete(Request $r, Catalog $service, ProductImageController $images)
+    {
+        foreach (['read', 'write', 'create', 'edit', 'archive'] as $action) {
+            $this->permit('products.'.$action);
+        }
+        $outer = $r->validate([
+            'details' => 'required|string|max:200000|json',
+            'front_photo' => 'required|file|max:10240',
+            'side_photo' => 'nullable|file|max:10240',
+            'shop_id' => 'prohibited',
+        ]);
+        $input = json_decode($outer['details'], true, 512, JSON_THROW_ON_ERROR);
+        if (! is_array($input) || array_is_list($input)) {
+            throw ValidationException::withMessages(['details' => 'Provide product details as a JSON object.']);
+        }
+        // Details arrived inside multipart JSON, so apply the same trimming and
+        // empty-string normalization as a normal request body.
+        array_walk_recursive($input, function (&$value) {
+            if (is_string($value)) {
+                $value = trim($value);
+                $value = $value === '' ? null : $value;
+            }
+        });
+        $d = $this->fields(Request::create('/', 'POST', $input));
+        if ((int) $d['initial_quantity'] !== 0) {
+            throw ValidationException::withMessages(['initial_quantity' => 'Opening quantity must be zero; confirm the stock entry to receive stock.']);
+        }
+        if (! empty($d['parent_product_id'])) {
+            throw ValidationException::withMessages(['parent_product_id' => 'Use the existing product variations workflow to add a variation.']);
+        }
+        if (trim($d['description'] ?? '') === '') {
+            throw ValidationException::withMessages(['description' => 'Add a product description before activating.']);
+        }
+
+        $photos = ['front_photo' => $r->file('front_photo')];
+        if ($r->hasFile('side_photo')) {
+            $photos['side_photo'] = $r->file('side_photo');
+        }
+        $hashes = [];
+        foreach ($photos as $field => $file) {
+            $hashes[$field] = hash_file('sha256', $file->getRealPath());
+        }
+        $written = [];
+        $actor = $r->user()->id;
+        try {
+            // One outer transaction: validation, catalogue identity, clean
+            // private file records, activation and notices succeed together.
+            // No externally visible draft or physical stock movement.
+            [$p, $created] = DB::transaction(function () use ($service, $images, $d, $actor, $photos, $hashes, &$written) {
+                [$p, $created] = $service->save($d, $actor, null, $hashes);
+                if (! $created) {
+                    return [$p->load('images'), false];
+                }
+                $front = $images->storeInitial($p, $photos['front_photo'], 'front_photo', $actor, $written);
+                $side = isset($photos['side_photo'])
+                    ? $images->storeInitial($p, $photos['side_photo'], 'side_photo', $actor, $written)
+                    : null;
+                $p->refresh();
+                $p->front_image_id = $front->id;
+                $p->side_image_id = $side?->id;
+                $p->save();
+                $active = $service->status($p->id, ['version' => $p->version, 'status' => 'active'], $actor);
+
+                return [$active->load('images'), true];
+            });
+        } catch (\Throwable $e) {
+            // Private storage is non-transactional; remove only this attempt's
+            // uniquely named files if any validation, scan or database step fails.
+            if ($written) {
+                try {
+                    if (! Storage::disk('private')->delete($written)) {
+                        report(new \RuntimeException('Could not remove rolled-back initial product photographs.'));
+                    }
+                } catch (\Throwable $cleanup) {
+                    report($cleanup);
+                }
+            }
+            throw $e;
+        }
 
         return response()->json(['data' => $p], $created ? 201 : 200);
     }
