@@ -168,6 +168,7 @@ final class SupplierInvoiceWorkflow
     private function delivery(int $id,int $supplier,?int $invoice=null): object
     {
         $d=$this->find('supplier_deliveries',$id,true);
+        abort_if($this->q('vista_warehouse_receipts')->where('source_type','supplier_delivery')->where('source_id',$id)->exists(),409,'This Vista Warehouse delivery was paid through Seller Wallet. Do not create a second payable; reconcile the external settlement separately.');
         abort_unless((int)$d->supplier_id===$supplier && in_array($d->status,['confirmed','corrected'],true),422,'Delivery is not eligible for this supplier invoice.');
         $linked=$this->q('supplier_invoice_deliveries')->where('delivery_id',$id)->first();
         abort_if($linked && (int)$linked->invoice_id!==$invoice,409,'Delivery is already invoiced.');
@@ -514,6 +515,7 @@ final class SupplierInvoiceWorkflow
     {
         return $this->operation('advance.create',$data,$actor,function(Shop $shop)use($data,$actor){
             $d=$this->find('supplier_deliveries',(int)$data['delivery_id'],true);$this->currency($shop,$d);
+            abort_if($this->q('vista_warehouse_receipts')->where('source_type','supplier_delivery')->where('source_id',$d->id)->exists(),409,'This Vista Warehouse delivery is already paid externally. Do not record a second advance.');
             abort_unless(in_array($d->status,['confirmed','corrected'],true),422,'Confirm the delivery before recording the advance.');
             abort_if($this->q('supplier_invoice_deliveries')->where('delivery_id',$d->id)->exists(),409,'Delivery is already invoiced; record its installment payment instead.');
             $amount=$this->amount((int)$data['amount_minor']);$method=$data['method'];$channel=$this->channel($method,$data['settlement_channel']??null);
@@ -640,6 +642,7 @@ final class SupplierInvoiceWorkflow
         $shop=app(TenantContext::class)->membership()->shop;
         $deliveries=$this->q('supplier_deliveries')->whereIn('status',['confirmed','corrected'])
             ->whereNotIn('id',$this->q('supplier_invoice_deliveries')->select('delivery_id'))
+            ->whereNotIn('id',$this->q('vista_warehouse_receipts')->where('source_type','supplier_delivery')->select('source_id'))
             ->when($supplier,fn($q,$v)=>$q->where('supplier_id',$v))->orderByDesc('document_date')->limit(500)->get();
         $advanceRows=$this->q('supplier_advances')->where('status','available')->whereColumn('allocated_minor','<','amount_minor')
             ->when($supplier,fn($q,$v)=>$q->where('supplier_id',$v))->orderBy('paid_on')->limit(500)->get();

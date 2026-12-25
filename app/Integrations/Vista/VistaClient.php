@@ -33,8 +33,18 @@ class VistaClient
             $request = $request->attach('file', $image['bytes'], $image['filename']);
         }
         try {
-            $response = $method === 'GET' ? $request->get($base.'/api/optical/'.$path, $data) : $request->post($base.'/api/optical/'.$path, $data);
+            $url = $base.'/api/optical/'.$path;
+            $response = match ($method) {
+                'GET' => $request->get($url, $data),
+                'POST' => $request->post($url, $data),
+                'PUT' => $request->put($url, $data),
+                'DELETE' => $request->delete($url, $data),
+                default => throw new \InvalidArgumentException('Unsupported Vista HTTP method.'),
+            };
         } catch (ConnectionException) {
+            if (str_starts_with($path, 'warehouse/')) {
+                throw new InternalWarehouseFailure(503, 'Vista Warehouse did not respond. Retry the same operation or check its status.', 'warehouse_provider_unavailable');
+            }
             throw new VistaFailure(503, 'Vista Express did not respond. Retry safely; reserved allocation is retained until the result is known.');
         }
         if (! $response->successful()) {
@@ -44,6 +54,9 @@ class VistaClient
             $invalid = array_filter(array_keys((array) $response->json('errors', [])), fn ($key) => is_string($key) && preg_match('/^(product\.)?[a-z_]+(\.[0-9]+)?$/D', $key));
             $fields = $invalid ? ' Fields: '.implode(', ', array_slice($invalid, 0, 10)).'.' : '';
             // Never log HTTP requests, bearer tokens, OAuth secrets or arbitrary remote exception content.
+            if (str_starts_with($path, 'warehouse/')) {
+                throw $this->warehouseFailure($code, $providerCode, $invalid);
+            }
             if ($providerCode === 'vista360_subscription_required') {
                 throw new VistaFailure(403, 'An active Vista Express 360 subscription is required. Renew or reactivate it in the Vista Seller Panel.', 'vista360_subscription_required', $providerData);
             }
@@ -53,9 +66,44 @@ class VistaClient
         }
         $body = $response->status() === 204 ? [] : $response->json();
         if (! is_array($body)) {
+            if (str_starts_with($path, 'warehouse/')) {
+                throw new InternalWarehouseFailure(502, 'Vista returned an unexpected Warehouse response. Please try again.', 'warehouse_invalid_response');
+            }
             throw new RuntimeException('Vista Express returned an invalid response.');
         }
 
         return $body;
     }
+
+    /** Translate only the known warehouse failures; do not expose arbitrary remote messages. */
+    private function warehouseFailure(int $status, ?string $code, array $fields): VistaFailure
+    {
+        $reason = match (true) {
+            $code === 'warehouse_reconnect_required', $status === 401 => 'warehouse_reconnect_required',
+            in_array($code, ['vista360_subscription_required', 'internal_warehouse_subscription_required'], true) => $code,
+            $status === 403 => 'warehouse_reconnect_required',
+            $status === 404 => 'warehouse_not_found',
+            $code === 'warehouse_quote_changed' => 'warehouse_quote_changed',
+            $status === 409 && $code === 'warehouse_key_conflict' => 'warehouse_checkout_key_conflict',
+            $code === 'warehouse_address_required' || in_array('shipping_address', $fields, true) || in_array('address', $fields, true) => 'warehouse_address_required',
+            $code === 'warehouse_insufficient_funds' || in_array('wallet', $fields, true) => 'warehouse_insufficient_funds',
+            $code === 'warehouse_stock_unavailable' || in_array('quantity', $fields, true) || in_array('warehouse_product_id', $fields, true) => 'warehouse_stock_unavailable',
+            $code === 'warehouse_invalid_cart' || in_array('cart', $fields, true) => 'warehouse_invalid_cart',
+            default => 'warehouse_provider_unavailable',
+        };
+        $message = match ($reason) {
+            'warehouse_reconnect_required' => 'Reconnect your Vista Express seller account.',
+            'vista360_subscription_required', 'internal_warehouse_subscription_required' => 'An eligible active Vista Express 360 subscription is required.',
+            'warehouse_not_found' => 'The Warehouse record is unavailable.',
+            'warehouse_quote_changed' => 'The Warehouse cart, quantities or prices changed. Review and confirm a new quote.',
+            'warehouse_checkout_key_conflict' => 'Vista could not accept this purchase key. No purchase was charged for this request. Review the cart and confirm a new purchase.',
+            'warehouse_address_required' => 'A verified business delivery address is required. Update it in the Vista Seller Panel.',
+            'warehouse_insufficient_funds' => 'The Seller Wallet has insufficient available funds.',
+            'warehouse_stock_unavailable' => 'Some requested Warehouse items or quantities are no longer available.',
+            'warehouse_invalid_cart' => 'Review unavailable or empty Warehouse cart items before checkout.',
+            default => 'Vista Warehouse is temporarily unavailable. Retry the same operation.',
+        };
+        return new InternalWarehouseFailure($status, $message, $reason);
+    }
+
 }

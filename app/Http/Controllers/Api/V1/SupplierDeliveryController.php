@@ -37,7 +37,8 @@ class SupplierDeliveryController extends Controller
     {
         if (FinancialVisibility::can(FinancialVisibility::ACCOUNTING) && app(TenantContext::class)->membership()->can('accounting.read')) {
             $delivery->setAttribute('invoice_id',DB::table('supplier_invoice_deliveries')->where('shop_id',$delivery->shop_id)->where('delivery_id',$delivery->id)->value('invoice_id'));
-            $delivery->setAttribute('billing_status',$delivery->invoice_id ? 'billed' : (in_array($delivery->status,['confirmed','corrected']) ? 'to_invoice' : null));
+            $external=DB::table('vista_warehouse_receipts')->where('shop_id',$delivery->shop_id)->where('source_type','supplier_delivery')->where('source_id',$delivery->id)->first();
+            $delivery->setAttribute('billing_status',$external ? 'paid_externally' : ($delivery->invoice_id ? 'billed' : (in_array($delivery->status,['confirmed','corrected']) ? 'to_invoice' : null)));
             $advances=DB::table('supplier_advances')->where('shop_id',$delivery->shop_id)->where('delivery_id',$delivery->id)->where('status','available');
             $delivery->setAttribute('advance_total_minor',(int)(clone $advances)->sum('amount_minor'));
             $delivery->setAttribute('advance_allocated_minor',(int)(clone $advances)->sum('allocated_minor'));
@@ -48,7 +49,7 @@ class SupplierDeliveryController extends Controller
     public function index(Request $r)
     {
         $this->permitRead();
-        $d=$r->validate(['search'=>'nullable|string|max:100','supplier_id'=>'nullable|integer|min:1','status'=>'nullable|in:draft,confirmed,corrected,reversed','billing_status'=>'nullable|in:to_invoice,billed','date_from'=>'nullable|date_format:Y-m-d','date_to'=>'nullable|date_format:Y-m-d','page'=>'nullable|integer|min:1']);
+        $d=$r->validate(['search'=>'nullable|string|max:100','supplier_id'=>'nullable|integer|min:1','status'=>'nullable|in:draft,confirmed,corrected,reversed','billing_status'=>'nullable|in:to_invoice,billed,paid_externally','date_from'=>'nullable|date_format:Y-m-d','date_to'=>'nullable|date_format:Y-m-d','page'=>'nullable|integer|min:1']);
         if (isset($d['billing_status'])) {
             FinancialVisibility::require(FinancialVisibility::ACCOUNTING);
             abort_unless(app(TenantContext::class)->membership()->can('accounting.read'),403);
@@ -57,14 +58,15 @@ class SupplierDeliveryController extends Controller
         if (!empty($d['billing_status'])) {
             $linked=DB::table('supplier_invoice_deliveries')->where('shop_id',app(TenantContext::class)->id())->select('delivery_id');
             if ($d['billing_status']==='billed') $q->whereIn('id',$linked);
-            else $q->whereIn('status',['confirmed','corrected'])->whereNotIn('id',$linked);
+            elseif ($d['billing_status']==='paid_externally') $q->whereIn('id',DB::table('vista_warehouse_receipts')->where('shop_id',app(TenantContext::class)->id())->where('source_type','supplier_delivery')->select('source_id'));
+            else $q->whereIn('status',['confirmed','corrected'])->whereNotIn('id',$linked)->whereNotIn('id',DB::table('vista_warehouse_receipts')->where('shop_id',app(TenantContext::class)->id())->where('source_type','supplier_delivery')->select('source_id'));
         }
         $summaryQuery=(clone $q)->whereIn('status',['confirmed','corrected','reversed']);
         $summaryIds=(clone $summaryQuery)->select('supplier_deliveries.id');
         $summary = ['confirmed_quantity'=>(int)DB::table('supplier_delivery_lines')->where('shop_id',app(TenantContext::class)->id())->whereIn('delivery_id',$summaryIds)->sum(DB::raw('quantity-returned_quantity'))];
         if(FinancialVisibility::can(FinancialVisibility::ACCOUNTING) && app(TenantContext::class)->membership()->can('accounting.read')) {
             $linked=DB::table('supplier_invoice_deliveries')->where('shop_id',app(TenantContext::class)->id())->select('delivery_id');
-            $toInvoice=(clone $summaryQuery)->whereIn('status',['confirmed','corrected'])->whereNotIn('id',$linked);
+            $toInvoice=(clone $summaryQuery)->whereIn('status',['confirmed','corrected'])->whereNotIn('id',$linked)->whereNotIn('id',DB::table('vista_warehouse_receipts')->where('shop_id',app(TenantContext::class)->id())->where('source_type','supplier_delivery')->select('source_id'));
             $summary['to_invoice_count']=(clone $toInvoice)->count();
             $summary['billed_count']=(clone $summaryQuery)->whereIn('id',$linked)->count();
             if(FinancialVisibility::can(FinancialVisibility::COST)) $summary['estimated_to_invoice_minor']=(int)$toInvoice->sum('gross_minor');

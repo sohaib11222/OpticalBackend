@@ -50,6 +50,9 @@ Route::middleware('web')->prefix('v1')->group(function () {
     });
     Route::middleware(['auth:sanctum', 'session.valid', 'actor:shop', 'account.verified', 'tenant', \App\Http\Middleware\Vista360SubscriptionAccess::class, \App\Http\Middleware\WorkspaceAccess::class])->group(base_path('routes/workspace.php'));
 
+    // Seller warehouse has a fresh provider-side access check on every operation.
+    // Deliberately not mirrored into the platform administrator workspace.
+    Route::middleware(['auth:sanctum', 'session.valid', 'actor:shop', 'account.verified', 'tenant', \App\Http\Middleware\InternalWarehouseErrors::class])->group(base_path('routes/internal_warehouse.php'));
     Route::prefix('admin')->middleware(['auth:sanctum', 'session.valid', 'actor:admin', 'account.verified'])->group(function () {
         Route::prefix('shops/{managedShop}/workspace')->whereNumber('managedShop')->middleware([AdminShopContext::class, \App\Http\Middleware\WorkspaceAccess::class])->group(base_path('routes/workspace.php'));
         Route::get('audit', [AdminOperationsController::class, 'audit']);

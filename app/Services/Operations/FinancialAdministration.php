@@ -72,6 +72,7 @@ class FinancialAdministration
             }
             if (! empty($data['purchase_order_id'])) {
                 abort_unless(\App\Models\PurchaseOrder::find($data['purchase_order_id']), 422, 'Purchase order was not found.');
+                abort_if(DB::table('vista_warehouse_receipts')->where('shop_id',$shop->id)->where('source_type','purchase_order')->where('source_id',$data['purchase_order_id'])->exists(),409,'This Vista Warehouse receipt is already paid externally. Do not create a duplicate payable.');
             }
             if (! empty($data['supplier_id'])) {
                 abort_unless(\App\Models\Supplier::find($data['supplier_id']), 422, 'Supplier was not found.');
